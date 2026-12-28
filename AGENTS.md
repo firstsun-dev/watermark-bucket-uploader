@@ -163,11 +163,14 @@ Draft PR description, commits, checks and review comments before editing.
 ## Verification and Definition of Done
 
 ```bash
-./init.sh
+./init.sh          # prepare this worktree; verifies nothing
+./init.sh --verify # manifest, lint with zero warnings, type check, tests
+./init.sh --full   # all of the above, production build and pnpm audit (needs the network)
 ```
 
-Runs install, build, test and lint with zero warnings. Release tooling stays pinned and the separate
-release-build workflow stays (#34).
+`./init.sh --check` reports whether the worktree is ready. Exit code 3 means a check could not run: run `./init.sh`
+first; do not set `HARNESS_EXTERNAL_ENV` or create markers to get past it. Run `./init.sh` in each worktree; never
+symlink or copy `node_modules`. Release tooling stays pinned and the separate release-build workflow stays (#34).
 
 The PR records each check as PASS, FAIL, SKIP or NOT RUN (with the reason). Never call a failure
 pre-existing without reproducing it on the base branch.
