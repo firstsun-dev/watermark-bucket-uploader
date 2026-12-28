@@ -12,4 +12,4 @@ The local prepare hook updates package.json, manifest.json and versions.json. pn
 
 ## Validation
 
-A frozen pnpm install and audit must show zero vulnerabilities including development dependencies. Tests must cover invalid CLI arguments, dry-run behavior, pull-request skipping, plugin loading, version synchronization and unchanged pnpm resolution. Run `./init.sh`, zero-warning lint and `pnpm audit`. No real release or push is performed during release-tooling validation.
+A frozen pnpm install and audit must show zero vulnerabilities including development dependencies. Tests must cover invalid CLI arguments, dry-run behavior, pull-request skipping, plugin loading, version synchronization and unchanged pnpm resolution. Run `./init.sh`, then `./init.sh --full`, which includes zero-warning lint, and `./init.sh --audit` (`pnpm audit`). No real release or push is performed during release-tooling validation.
