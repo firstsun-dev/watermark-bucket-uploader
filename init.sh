@@ -4,6 +4,7 @@
 
 HARNESS_REQUIRED=(AGENTS.md package.json pnpm-lock.yaml pnpm-workspace.yaml manifest.json versions.json styles.css)
 HARNESS_SCOPES="manifest lint typecheck test"
+HARNESS_FLAGS=("--audit Check all dependencies for known vulnerabilities (network; not part of --full)")
 
 # manifest.json, package.json and versions.json must describe the same release.
 check_manifest() {
@@ -29,7 +30,11 @@ repo_verify() {
 
 repo_full() {
   run_shown build pnpm run build
-  # Includes development dependencies; see docs/security/release-tooling-remediation.md. Offline it is NOT RUN, never PASS.
+  result SKIP audit "separate, because advisories change without a commit; run ./init.sh --audit"
+}
+
+# Includes development dependencies; required by docs/security/release-tooling-remediation.md. Offline it is NOT RUN, never PASS.
+repo_flag_audit() {
   if need_network audit; then run audit pnpm audit; fi
 }
 

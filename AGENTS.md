@@ -165,7 +165,8 @@ Draft PR description, commits, checks and review comments before editing.
 ```bash
 ./init.sh          # prepare this worktree; verifies nothing
 ./init.sh --verify # manifest, lint with zero warnings, type check, tests
-./init.sh --full   # all of the above, production build and pnpm audit (needs the network)
+./init.sh --full   # all of the above and the production build
+./init.sh --audit  # pnpm audit, needs the network; must pass before release tooling changes
 ```
 
 `./init.sh --check` reports whether the worktree is ready. Exit code 3 means a check could not run: run `./init.sh`

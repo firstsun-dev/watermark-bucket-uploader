@@ -133,7 +133,7 @@ Use Node.js 24 and the pinned pnpm 12.14.0 for development and releases.
 
 Release automation uses the local `semantic-release` workspace adapter in `tools/semantic-release`, backed by the official `@semantic-release/core` pinned to `1.0.0-beta.1`. This approved prerelease core avoids unused npm publishing dependencies. The adapter preserves pull-request skipping and defaults local runs to dry-run mode. Version preparation updates the package, plugin manifest and compatibility versions while leaving pnpm dependency resolution unchanged. The existing separate release-build workflow builds and uploads the tagged release artifacts.
 
-The workspace minimatch override selects patched versions for development tools. Validate tooling upgrades with `./init.sh` and then `./init.sh --full`, which includes `pnpm audit` and zero-warning lint. Use `pnpm exec semantic-release --help` to inspect supported release options.
+The workspace minimatch override selects patched versions for development tools. Validate tooling upgrades with `./init.sh`, then `./init.sh --full`, which includes zero-warning lint, and `./init.sh --audit` (`pnpm audit`). Use `pnpm exec semantic-release --help` to inspect supported release options.
 
 ```bash
 git clone https://github.com/firstsun-dev/watermark-bucket-uploader.git
