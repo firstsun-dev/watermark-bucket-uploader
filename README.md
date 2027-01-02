@@ -115,7 +115,9 @@ Watermarking is off by default and can be disabled entirely — skip this sectio
 | `Ctrl/Cmd+V` in any note | Intercepts the image, processes it, uploads, inserts `![](url)` |
 | Drag & drop onto the editor | Same pipeline (enable "Upload on drag" in settings) |
 | Command Palette → `Upload image` | Pick a local file to upload manually |
-| Auto-upload on create | Any image added to your vault is uploaded and removed locally |
+| Auto-upload on create | Any image added to your vault while a note is open is uploaded and removed locally, unless the note or the image matches an ignore pattern |
+
+Auto-upload replaces every embed of the image in the open note with the uploaded link, or inserts the link at the cursor if there is none. The local file is removed only if exactly one embed was replaced and no other reference is found.
 
 ## Privacy and security
 

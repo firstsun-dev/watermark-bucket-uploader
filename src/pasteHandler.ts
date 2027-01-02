@@ -1,8 +1,9 @@
-import { Editor, Notice } from "obsidian";
+import { Editor, EditorPosition, Notice } from "obsidian";
 import { filesize } from "filesize";
 import { R2UploaderSettings } from "./settings";
 import { compressImage, convertToWebP, applyWatermark } from "./imageProcessor";
 import { uploadFile, formatTimestamp, wrapFileDependingOnType, resolveFolder } from "./uploader";
+import type { Range } from "./localLinks";
 import { S3Client } from "@aws-sdk/client-s3";
 
 const TABLE_SURROUNDING_CHARS = 20;
@@ -75,6 +76,11 @@ async function processFile(
 	return processedFile;
 }
 
+interface UploadResult {
+	ok: boolean;
+	text: string;
+}
+
 async function handleFileUpload(
 	file: File,
 	fileIndex: number,
@@ -89,7 +95,7 @@ async function handleFileUpload(
 	writeBinary: (path: string, data: Uint8Array) => Promise<void>,
 	getFilePath: ((path: string) => string) | null,
 	log: (...args: unknown[]) => void,
-): Promise<string | undefined> {
+): Promise<UploadResult> {
 	try {
 		log(`pipeline: start — "${file.name}" (${filesize(file.size)}, type=${thisType})`);
 		const processedFile = await processFile(file, thisType, settings, readBinary, log);
@@ -115,17 +121,86 @@ async function handleFileUpload(
 		}
 
 		log(`pipeline: uploaded → ${url}`);
-		return wrapFileDependingOnType(url, thisType, "");
+		return { ok: true, text: wrapFileDependingOnType(url, thisType, "") };
 	} catch (error) {
 		console.error("[R2Uploader]", error);
-		const message = error instanceof Error ? error.message : String(error);
-		return `Error uploading file: ${message}`;
+		// The notice and the note omit the error message, which could contain credentials.
+		new Notice(`Failed to upload ${file.name}. Check your connection and upload settings.`);
+		return { ok: false, text: `Upload failed: ${file.name}` };
 	}
 }
 
+const countOccurrences = (content: string, text: string) => content.split(text).length - 1;
+
+/** Auto-upload of a file that already exists in the vault, which the note may embed. */
+export interface AutoUpload {
+	file: File;
+	/** Obsidian may add the embed only after the file is created. */
+	waitForEmbed: () => Promise<void>;
+	findEmbeds: () => Range[];
+}
+
+export interface InsertedLinks {
+	/** How many embeds of the local file the new link replaced; 0 if it was inserted at the cursor. */
+	replacedCount: number;
+	isInNote: () => boolean;
+}
+
+/** Inserts the results and reports them. Returns a value only on full success. */
+function insertResults(
+	results: (UploadResult | undefined)[],
+	editor: Editor,
+	cursorPos: EditorPosition,
+	isNoteOpen: () => boolean,
+	autoUpload?: AutoUpload,
+): InsertedLinks | undefined {
+	const uploadedCount = results.filter((r) => r?.ok).length;
+	// Auto-upload keeps the original link on failure, so it inserts no failure text
+	const insertable = results.filter((r): r is UploadResult => r !== undefined && (r.ok || !autoUpload));
+	const text = insertable.map((r) => r.text).join("\n");
+	let inserted: InsertedLinks | undefined;
+	if (text) {
+		if (!isNoteOpen()) {
+			new Notice("The note was closed or changed during the upload, so no link was inserted.");
+			return undefined;
+		}
+		inserted = insertText(text, editor, cursorPos, autoUpload);
+	}
+	if (uploadedCount === results.length) {
+		new Notice("All files uploaded successfully");
+		return inserted;
+	}
+	// A single failed file already has its own notice
+	if (results.length > 1 || !results[0]) {
+		new Notice(`Uploaded ${uploadedCount} of ${results.length} files.`);
+	}
+	return undefined;
+}
+
+/** Replaces the embeds of an auto-uploaded file, or inserts at the cursor. Runs without waiting, so positions stay valid. */
+function insertText(text: string, editor: Editor, cursorPos: EditorPosition, autoUpload?: AutoUpload): InsertedLinks {
+	const embeds = autoUpload?.findEmbeds() ?? [];
+	const changes = embeds.length > 0
+		? embeds.map(({ from, to }) => ({ from: editor.offsetToPos(from), to: editor.offsetToPos(to), text }))
+		// The note may have been edited during an auto-upload
+		: [{ from: autoUpload ? editor.getCursor() : cursorPos, text }];
+	// The same text may already be in the note, so its presence alone proves nothing
+	const expectedCount = countOccurrences(editor.getValue(), text) + changes.length;
+	const isInNote = () => countOccurrences(editor.getValue(), text) >= expectedCount;
+
+	editor.transaction({ changes });
+	if (!isInNote()) throw new Error("The note could not be edited, so nothing was inserted.");
+	return { replacedCount: embeds.length, isInNote };
+}
+
+/**
+ * Uploads the event's files, or the file of an auto-upload, and inserts their links.
+ * Returns a value only if every file was uploaded and inserted.
+ */
 export async function pasteHandler(
 	ev: ClipboardEvent | DragEvent | Event | null,
 	editor: Editor,
+	cursorPos: EditorPosition,
 	settings: R2UploaderSettings,
 	s3: S3Client,
 	readBinary: (path: string) => Promise<ArrayBuffer>,
@@ -136,8 +211,9 @@ export async function pasteHandler(
 	shouldIgnore: () => boolean,
 	log: (...args: unknown[]) => void,
 	saveSettings: () => Promise<void>,
-	directFile?: File,
-): Promise<void> {
+	isNoteOpen: () => boolean,
+	autoUpload?: AutoUpload,
+): Promise<InsertedLinks | undefined> {
 	if (ev?.defaultPrevented) return;
 
 	const noteFile = getActiveFile();
@@ -150,8 +226,8 @@ export async function pasteHandler(
 	const uploadPdf = (fm.uploadPdf as boolean | undefined) ?? settings.uploadPdf;
 
 	let files: File[] = [];
-	if (directFile) {
-		files = [directFile];
+	if (autoUpload) {
+		files = [autoUpload.file];
 	} else if (ev) {
 		switch (ev.type) {
 			case "paste":
@@ -169,10 +245,12 @@ export async function pasteHandler(
 
 	if (files.length === 0) return;
 	if (shouldIgnore()) return;
+	if (!isNoteOpen()) {
+		new Notice("The note was closed or changed before the upload, so nothing was uploaded.");
+		return;
+	}
 	if (ev) ev.preventDefault();
 	new Notice("Uploading files...");
-
-	const cursorPos = editor.getCursor();
 
 	const startSeq = settings.uploadSeq;
 	settings.uploadSeq += files.length;
@@ -195,11 +273,8 @@ export async function pasteHandler(
 
 	try {
 		const results = await Promise.all(uploads);
-		const validResults = results.filter((r): r is string => r !== undefined);
-		if (validResults.length > 0) {
-			editor.transaction({ changes: [{ from: cursorPos, text: validResults.join("\n") }] });
-			new Notice("All files uploaded successfully");
-		}
+		if (results.some((r) => r?.ok)) await autoUpload?.waitForEmbed();
+		return insertResults(results, editor, cursorPos, isNoteOpen, autoUpload);
 	} catch (error) {
 		console.error("[R2Uploader] upload error:", error);
 		const message = error instanceof Error ? error.message : String(error);
