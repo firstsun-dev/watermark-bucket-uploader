@@ -85,6 +85,7 @@ export default class R2UploaderPlugin extends Plugin {
 		
 		const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
 		if (!activeView || this.shouldIgnoreCurrentFile()) return;
+		if (matchesGlobPattern(file.path, this.settings.ignorePattern)) return;
 
 		try {
 			const fileContent = await this.app.vault.readBinary(file);
