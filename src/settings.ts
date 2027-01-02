@@ -15,6 +15,7 @@ export interface PasteFunction {
 		this: HTMLElement,
 		event: ClipboardEvent | DragEvent,
 		editor: import("obsidian").Editor,
+		info: import("obsidian").MarkdownView | import("obsidian").MarkdownFileInfo,
 	): void;
 }
 

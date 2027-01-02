@@ -1,7 +1,7 @@
 // Based on jvsteiner/s3-image-uploader (MIT License)
 // Extended with WebP conversion, watermark with live preview, and collapsible settings UI.
 
-import { Editor, MarkdownView, Notice, Plugin, TFile } from "obsidian";
+import { Editor, MarkdownFileInfo, MarkdownView, Notice, Plugin, TFile } from "obsidian";
 import { S3Client } from "@aws-sdk/client-s3";
 import { minimatch } from "minimatch";
 import { R2UploaderSettings, DEFAULT_SETTINGS, R2UploaderSettingTab, PasteFunction } from "./settings";
@@ -55,18 +55,18 @@ export default class R2UploaderPlugin extends Plugin {
 			name: "Upload image",
 			icon: "image-plus",
 			mobileOnly: false,
-			editorCallback: (editor) => {
+			editorCallback: (editor, info) => {
 				const input = createEl("input");
 				input.type = "file";
 				input.oninput = (event) => {
-					if (event.target) void this.runPasteHandler(event, editor);
+					if (event.target) void this.runPasteHandler(event, editor, info);
 				};
 				input.click();
 				input.remove();
 			},
 		});
 
-		this.pasteFunction = (event, editor) => { void this.runPasteHandler(event, editor); };
+		this.pasteFunction = (event, editor, info) => { void this.runPasteHandler(event, editor, info); };
 		this.registerEvent(this.app.workspace.on("editor-paste", this.pasteFunction));
 		this.registerEvent(this.app.workspace.on("editor-drop", this.pasteFunction));
 
@@ -86,15 +86,27 @@ export default class R2UploaderPlugin extends Plugin {
 		const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
 		if (!activeView || this.shouldIgnoreCurrentFile()) return;
 
+		const note = activeView.file;
 		try {
 			const fileContent = await this.app.vault.readBinary(file);
 			const newFile = new File([fileContent], file.name, { type: `image/${file.extension}` });
-			await this.runPasteHandler(null, activeView.editor, newFile);
+			// Another note may have opened while the image was read
+			if (this.app.workspace.getActiveFile() !== note || !this.isNoteOpen(activeView, note)) {
+				new Notice(`Kept ${file.name}: the note was closed or changed before the upload.`);
+				return;
+			}
+
+			const newLink = await this.runPasteHandler(null, activeView.editor, activeView, newFile);
+			if (!newLink) return;
 			
 			// Wait for the editor to update with the new Obsidian link
 			await new Promise((resolve) => window.setTimeout(resolve, AUTO_UPLOAD_DELAY));
 			
 			const content = activeView.editor.getValue();
+			if (!this.isNoteOpen(activeView, note) || !content.includes(newLink)) {
+				new Notice(`Kept ${file.name}: its new link could not be confirmed in the note.`);
+				return;
+			}
 			const vaultWithConfig = this.app.vault as unknown as { getConfig(key: string): boolean };
 			const useMarkdownLinks = vaultWithConfig.getConfig("useMarkdownLinks");
 			
@@ -127,11 +139,25 @@ export default class R2UploaderPlugin extends Plugin {
 		await this.saveData(this.settings);
 	}
 
+	/**
+	 * Obsidian reuses a view and its editor when another note opens in the same tab,
+	 * and a closed view's editor is no longer saved. Check before editing after a wait.
+	 */
+	private isNoteOpen(info: MarkdownView | MarkdownFileInfo, note: TFile | null): boolean {
+		if (info.file !== note) return false;
+		if (!(info instanceof MarkdownView)) return true;
+		let attached = false;
+		this.app.workspace.iterateAllLeaves((leaf) => { if (leaf === info.leaf) attached = true; });
+		return attached;
+	}
+
 	private runPasteHandler(
 		ev: ClipboardEvent | DragEvent | Event | null,
 		editor: Editor,
+		info?: MarkdownView | MarkdownFileInfo,
 		directFile?: File,
-	): Promise<void> {
+	): Promise<string | undefined> {
+		const note = info?.file ?? null;
 		const adapter = this.app.vault.adapter;
 		const getFilePath = "getFilePath" in adapter
 			? (path: string) => (adapter as unknown as { getFilePath(p: string): string }).getFilePath(path)
@@ -157,6 +183,7 @@ export default class R2UploaderPlugin extends Plugin {
 			() => this.shouldIgnoreCurrentFile(),
 			(...args) => this.log(...args),
 			() => this.saveSettings(),
+			() => !info || this.isNoteOpen(info, note),
 			directFile,
 		);
 	}

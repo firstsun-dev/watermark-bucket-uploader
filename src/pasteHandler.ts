@@ -1,4 +1,4 @@
-import { Editor, Notice } from "obsidian";
+import { Editor, EditorPosition, Notice } from "obsidian";
 import { filesize } from "filesize";
 import { R2UploaderSettings } from "./settings";
 import { compressImage, convertToWebP, applyWatermark } from "./imageProcessor";
@@ -75,6 +75,11 @@ async function processFile(
 	return processedFile;
 }
 
+interface UploadResult {
+	ok: boolean;
+	text: string;
+}
+
 async function handleFileUpload(
 	file: File,
 	fileIndex: number,
@@ -89,7 +94,7 @@ async function handleFileUpload(
 	writeBinary: (path: string, data: Uint8Array) => Promise<void>,
 	getFilePath: ((path: string) => string) | null,
 	log: (...args: unknown[]) => void,
-): Promise<string | undefined> {
+): Promise<UploadResult> {
 	try {
 		log(`pipeline: start — "${file.name}" (${filesize(file.size)}, type=${thisType})`);
 		const processedFile = await processFile(file, thisType, settings, readBinary, log);
@@ -115,14 +120,51 @@ async function handleFileUpload(
 		}
 
 		log(`pipeline: uploaded → ${url}`);
-		return wrapFileDependingOnType(url, thisType, "");
+		return { ok: true, text: wrapFileDependingOnType(url, thisType, "") };
 	} catch (error) {
 		console.error("[R2Uploader]", error);
 		const message = error instanceof Error ? error.message : String(error);
-		return `Error uploading file: ${message}`;
+		// The notice omits the error message, which could contain credentials.
+		new Notice(`Failed to upload ${file.name}. Check your connection and upload settings.`);
+		return { ok: false, text: `Error uploading file: ${message}` };
 	}
 }
 
+/** Inserts the results and reports them. Returns the inserted text only on full success. */
+function insertResults(
+	results: (UploadResult | undefined)[],
+	editor: Editor,
+	cursorPos: EditorPosition,
+	isNoteOpen: () => boolean,
+	isAutoUpload: boolean,
+): string | undefined {
+	const uploadedCount = results.filter((r) => r?.ok).length;
+	// Auto-upload keeps the original link on failure, so it inserts no error text
+	const insertable = results.filter((r): r is UploadResult => r !== undefined && (r.ok || !isAutoUpload));
+	const text = insertable.map((r) => r.text).join("\n");
+	if (text) {
+		if (!isNoteOpen()) {
+			new Notice("The note was closed or changed during the upload, so no link was inserted.");
+			return undefined;
+		}
+		editor.transaction({ changes: [{ from: cursorPos, text }] });
+	}
+	if (uploadedCount === results.length) {
+		if (!editor.getValue().includes(text)) throw new Error("The link could not be inserted.");
+		new Notice("All files uploaded successfully");
+		return text;
+	}
+	// A single failed file already has its own notice
+	if (results.length > 1 || !results[0]) {
+		new Notice(`Uploaded ${uploadedCount} of ${results.length} files.`);
+	}
+	return undefined;
+}
+
+/**
+ * Uploads the event's files, or `directFile` for auto-upload, and inserts their links.
+ * Returns the inserted text only if every file was uploaded and the insertion succeeded.
+ */
 export async function pasteHandler(
 	ev: ClipboardEvent | DragEvent | Event | null,
 	editor: Editor,
@@ -136,8 +178,9 @@ export async function pasteHandler(
 	shouldIgnore: () => boolean,
 	log: (...args: unknown[]) => void,
 	saveSettings: () => Promise<void>,
+	isNoteOpen: () => boolean,
 	directFile?: File,
-): Promise<void> {
+): Promise<string | undefined> {
 	if (ev?.defaultPrevented) return;
 
 	const noteFile = getActiveFile();
@@ -195,11 +238,7 @@ export async function pasteHandler(
 
 	try {
 		const results = await Promise.all(uploads);
-		const validResults = results.filter((r): r is string => r !== undefined);
-		if (validResults.length > 0) {
-			editor.transaction({ changes: [{ from: cursorPos, text: validResults.join("\n") }] });
-			new Notice("All files uploaded successfully");
-		}
+		return insertResults(results, editor, cursorPos, isNoteOpen, directFile !== undefined);
 	} catch (error) {
 		console.error("[R2Uploader] upload error:", error);
 		const message = error instanceof Error ? error.message : String(error);
