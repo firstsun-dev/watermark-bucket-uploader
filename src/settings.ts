@@ -422,7 +422,7 @@ export class R2UploaderSettingTab extends PluginSettingTab {
 		this.addToggleSetting(uploadEl, "Copy to local folder instead", "", "localUpload");
 		this.addStringSetting(uploadEl, "Local folder path", "", "Folder", "localUploadFolder");
 		this.addToggleSetting(uploadEl, "Disable auto-upload on file create", "Prevent uploads when files are created by sync tools.", "disableAutoUploadOnCreate");
-		this.addStringSetting(uploadEl, "Ignore pattern", "Glob patterns to skip, comma-separated. E.g. Private/*, **/drafts/**", "Private/*, **/drafts/**", "ignorePattern");
+		this.addStringSetting(uploadEl, "Ignore pattern", "Glob patterns to skip, comma-separated. Checked against the open note and, for auto-upload on create, the new file. E.g. Private/**, **/drafts/**", "Private/**, **/drafts/**", "ignorePattern");
 	}
 
 	private addImageProcessingSection(containerEl: HTMLElement): void {

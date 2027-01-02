@@ -102,6 +102,7 @@ export default class R2UploaderPlugin extends Plugin {
 		
 		const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
 		if (!activeView || this.shouldIgnoreCurrentFile()) return;
+		if (matchesGlobPattern(file.path, this.settings.ignorePattern)) return;
 
 		const target = this.captureTarget(activeView.editor, activeView);
 		try {
