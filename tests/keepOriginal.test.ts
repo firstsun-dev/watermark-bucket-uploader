@@ -30,6 +30,15 @@ function makeFile(path: string): TFile {
 	return Object.assign(Object.create(TFile.prototype) as TFile, { path, name, basename, extension });
 }
 
+/** Resolves links like Obsidian: relative to the note, by full path, or by the end of the path. */
+function resolveLink(files: TFile[], linkpath: string, sourcePath: string): TFile | null {
+	const isRelative = /^\.\.?\//.test(linkpath);
+	const path = decodeURI(new URL(encodeURI(linkpath), `http://vault/${isRelative ? sourcePath : ""}`).pathname).slice(1);
+	return files.find((f) => f.path === path)
+		?? (isRelative ? undefined : files.find((f) => f.path.endsWith(`/${path}`)))
+		?? null;
+}
+
 function makeEditor(initial: string) {
 	const editor = {
 		text: initial,
@@ -47,10 +56,17 @@ function makeEditor(initial: string) {
 	return editor;
 }
 
-function setup(overrides: Partial<R2UploaderSettings> = {}, noteText = NOTE) {
+function setup(overrides: Partial<R2UploaderSettings> = {}, noteText = NOTE, imagePath = "Assets/image.png") {
 	const note = makeFile("Notes/foo.md");
 	const other = makeFile("Notes/other.md");
-	const image = makeFile("Assets/image.png");
+	const image = makeFile(imagePath);
+	const files = [image];
+	const metadataCache = {
+		getFileCache: () => null,
+		getFirstLinkpathDest: (linkpath: string, sourcePath: string) => resolveLink(files, linkpath, sourcePath),
+		resolvedLinks: {} as Record<string, Record<string, number>>,
+		unresolvedLinks: {} as Record<string, Record<string, number>>,
+	};
 	const editor = makeEditor(noteText);
 	const leaf: { view?: unknown } = {};
 	const view = Object.assign(Object.create(MarkdownView.prototype) as MarkdownView, { editor, file: note, leaf });
@@ -88,15 +104,19 @@ function setup(overrides: Partial<R2UploaderSettings> = {}, noteText = NOTE) {
 				getConfig: () => false,
 				getAbstractFileByPath: () => note,
 			},
-			metadataCache: { getFileCache: () => null },
+			metadataCache,
 			fileManager: { trashFile },
 		},
 	}) as unknown as PluginInternals;
 
 	return {
-		plugin, editor, view, note, other, open, trashFile, writeBinary, readBinary,
+		plugin, editor, view, note, other, open, files, metadataCache, trashFile, writeBinary, readBinary,
 		create: () => plugin.handleFileCreate(image),
-		createAt: (path: string) => plugin.handleFileCreate(makeFile(path)),
+		createAt: (path: string) => {
+			const file = makeFile(path);
+			files.push(file);
+			return plugin.handleFileCreate(file);
+		},
 		trashedPaths: () => trashFile.mock.calls.map(([file]) => (file as TFile).path),
 		// Obsidian reuses the same view and editor when another note opens in the same tab.
 		switchNoteInSameTab: () => {
@@ -313,13 +333,6 @@ describe("auto-upload on create: success", () => {
 		t.expectReplaced(REMOTE_LINK);
 	});
 
-	it("still trashes the original when the old link is not found", async () => {
-		const t = setup({}, "no link here");
-		await t.create();
-		expect(t.trashFile).toHaveBeenCalledTimes(1);
-		expect(notices).toContain("Failed to find: ![[image.png]]");
-	});
-
 	it("localUpload copies the file, then trashes the original", async () => {
 		const t = setup({ localUpload: true, localUploadFolder: "copies" });
 		await t.create();
@@ -370,6 +383,126 @@ async function run(t: ReturnType<typeof setup>, type: string, files: File[], whi
 	return event;
 }
 
+describe("auto-upload on create: old link", () => {
+	const NEW = "![image](http://127.0.0.1:9/fake-bucket/";
+	const withoutNewLink = (text: string) => text.replace(/!\[image\]\(http:\/\/127\.0\.0\.1:9\/\S+?\.png\)/, "");
+
+	it.each([
+		["wikilink", "![[image.png]]"],
+		["wikilink with path", "![[Assets/image.png]]"],
+		["wikilink with size", "![[image.png|300]]"],
+		["wikilink with path, alias and size", "![[Assets/image.png|a photo|300]]"],
+		["wikilink with escaped pipe in a table", "![[image.png\\|300]]"],
+		["wikilink with relative path", "![[../Assets/image.png]]"],
+		["wikilink with subpath", "![[image.png#center]]"],
+		["Markdown link", "![](image.png)"],
+		["Markdown link with alt text and path", "![a photo|300](Assets/image.png)"],
+		["Markdown link with relative path", "![](../Assets/image.png)"],
+		["Markdown link with title", '![x](Assets/image.png "Title")'],
+		["Markdown link in angle brackets", "![x](<Assets/image.png>)"],
+	])("is removed and nothing else changes: %s", async (_name, link) => {
+		const t = setup({}, `a ${link} b [[foo]] ![[other.png]]`);
+		await t.create();
+		expect(t.editor.text.startsWith(NEW)).toBe(true);
+		expect(withoutNewLink(t.editor.text)).toBe("a  b [[foo]] ![[other.png]]");
+		expect(t.trashedPaths()).toEqual(["Assets/image.png"]);
+	});
+
+	it.each([
+		["encoded space", "My files/image x.png", "![](My%20files/image%20x.png)"],
+		["space in angle brackets", "My files/image x.png", "![](<My files/image x.png>)"],
+		["parentheses", "Assets/image (1).png", "![](image%20(1).png)"],
+		["percent sign", "Assets/100%.png", "![](<100%.png>)"],
+		["encoded hash", "Assets/a#b.png", "![](a%23b.png)"],
+		["non-ASCII name", "附件/圖片 1.png", "![](%E9%99%84%E4%BB%B6/%E5%9C%96%E7%89%87%201.png)"],
+	])("is removed for a file name with special characters: %s", async (_name, path, link) => {
+		const t = setup({}, `a ${link} b`, path);
+		t.metadataCache.getFirstLinkpathDest = (linkpath) =>
+			t.files.find((f) => f.path === linkpath || f.path.endsWith(`/${linkpath}`)) ?? null;
+		await t.create();
+		expect(withoutNewLink(t.editor.text)).toBe("a  b");
+		expect(t.trashedPaths()).toEqual([path]);
+	});
+
+	async function expectLocalFileKept(t: ReturnType<typeof setup>, text: string) {
+		await t.create();
+		expect.soft(t.trashFile).not.toHaveBeenCalled();
+		expect.soft(t.editor.text).toContain(NEW);
+		expect.soft(withoutNewLink(t.editor.text)).toBe(text);
+		expect.soft(notices.some((n) => n.startsWith("Uploaded image.png but kept the local file"))).toBe(true);
+	}
+
+	it.each([
+		["no link", "no link here"],
+		["two links", "![[image.png]] and ![](Assets/image.png)"],
+		["a link that is not an embed", "see [the photo](Assets/image.png)"],
+		["an embed and a plain link", "![[image.png]] and [[image.png|photo]]"],
+		["HTML image", '<img src="Assets/image.png">'],
+		["an embed and a reference definition", "![[image.png]]\n\n[photo]: Assets/image.png"],
+		["a link in properties", '---\ncover: "![[image.png]]"\n---\ntext'],
+		["a link in a code block", "```\n![[image.png]]\n```\ntext"],
+		["a link in a code block in a list", "- ~~~md\n  ![[image.png]]\n  ~~~\n- text"],
+		["a link after a shorter fence in a code block", "````\n```\n![[image.png]]\n````\ntext"],
+		["a link in inline code", "use `![[image.png]]` here"],
+	])("original and its links are kept: %s", async (_name, text) => {
+		const t = setup({}, text);
+		t.editor.getCursor = () => ({ line: 0, ch: text.length }); // inserting first would break properties
+		await expectLocalFileKept(t, text);
+	});
+
+	it("an embed after properties and a code block is removed", async () => {
+		const before = "---\ntags: a\n---\n```js\ncode\n```\n";
+		const t = setup({}, `${before}![[image.png]]`);
+		t.editor.getCursor = () => ({ line: 0, ch: before.length });
+		await t.create();
+		expect(withoutNewLink(t.editor.text)).toBe(before);
+		expect(t.trashedPaths()).toEqual(["Assets/image.png"]);
+	});
+
+	it("a link to a file with the same name in another folder is not touched", async () => {
+		const text = "![[Other/image.png]] ![[image.png]]";
+		const t = setup({}, text);
+		t.files.unshift(makeFile("Other/image.png"));
+		await expectLocalFileKept(t, text); // both links lead to the other file
+	});
+
+	it("only the link to the created file is removed among files with the same name", async () => {
+		const t = setup({}, "![[Other/image.png]] ![[Assets/image.png]]");
+		t.files.unshift(makeFile("Other/image.png"));
+		await t.create();
+		expect(withoutNewLink(t.editor.text)).toBe("![[Other/image.png]] ");
+		expect(t.trashedPaths()).toEqual(["Assets/image.png"]);
+	});
+
+	it("original is kept while the new file is not indexed", async () => {
+		const t = setup();
+		t.files.length = 0;
+		await expectLocalFileKept(t, NOTE);
+	});
+
+	it.each(["resolvedLinks", "unresolvedLinks"] as const)("original is kept when another note links to it: %s", async (key) => {
+		const t = setup();
+		t.metadataCache[key] = {
+			"Notes/foo.md": { "Assets/image.png": 1 },
+			"Notes/other.md": { [key === "resolvedLinks" ? "Assets/image.png" : "image.png"]: 1 },
+		};
+		await expectLocalFileKept(t, NOTE);
+	});
+
+	it("original is kept when the editor silently drops the removal", async () => {
+		const t = setup();
+		t.editor.replaceRange.mockImplementation(() => {});
+		await expectLocalFileKept(t, NOTE);
+	});
+
+	it("handles a long note with unclosed brackets quickly", async () => {
+		const text = `${"![[a ".repeat(20_000)}${"![a](b".repeat(20_000)}${"`".repeat(20_001)} `;
+		const start = performance.now();
+		await setup({}, text).create();
+		expect(performance.now() - start).toBeLessThan(2000);
+	});
+});
+
 describe("paste, drop and upload command", () => {
 	const txt = new File(["x"], "notes.txt", { type: "text/plain" });
 	const types = ["paste", "drop", "input"];
@@ -390,6 +523,21 @@ describe("paste, drop and upload command", () => {
 		expect(t.editor.text).toMatch(/^!\[image\]\(\S+\)\nUpload failed: b\.pngbefore/);
 		expect(notices).not.toContain(SUCCESS);
 		expect(notices).toContain("Uploaded 1 of 2 files.");
+	});
+
+	it.each([
+		["every file uploaded", 2],
+		["some files uploaded", 1],
+		["no file uploaded", 0],
+	])("says so when the editor silently drops the links: %s", async (_name, uploaded) => {
+		requestUrl.mockRejectedValue(new Error("Request failed, status 403"));
+		for (let i = 0; i < uploaded; i++) requestUrl.mockResolvedValueOnce(OK);
+		const t = setup();
+		t.editor.transaction.mockImplementation(() => {});
+		await run(t, "paste", [png("a.png"), png("b.png")]);
+		expect(notices).toContain("Error: The note could not be edited, so nothing was inserted.");
+		expect(notices).not.toContain(SUCCESS);
+		expect(notices).not.toContain(`Uploaded ${uploaded} of 2 files.`);
 	});
 
 	it("an unsupported file in the batch is not reported as success", async () => {
@@ -516,7 +664,7 @@ describe("localUpload: the plugin's own copies do not trigger auto-upload", () =
 		t.writeBinary.mockReset().mockResolvedValue(undefined);
 		const path = "copies/" + (/copies\/(\S+?\.png)/.exec(t.editor.text)?.[1] ?? "");
 		await t.createAt(path);
-		expect(t.trashedPaths()).toEqual([path]);
+		expect(t.writeBinary).toHaveBeenCalledTimes(1);
 	});
 
 	it("a failed write does not block a later file at the same path", async () => {
@@ -524,7 +672,7 @@ describe("localUpload: the plugin's own copies do not trigger auto-upload", () =
 		t.writeBinary.mockRejectedValueOnce(new Error("ENOSPC"));
 		await run(t, "paste", [png("a.png")]);
 		await t.createAt(copyPath(t));
-		expect(t.trashedPaths()).toEqual([copyPath(t)]);
+		expect(t.writeBinary).toHaveBeenCalledTimes(2);
 	});
 
 	it("a copy whose create event never comes is forgotten after a while", async () => {
@@ -532,6 +680,6 @@ describe("localUpload: the plugin's own copies do not trigger auto-upload", () =
 		await run(t, "paste", [png("a.png")]);
 		vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 5 * 60_000 + 1 });
 		await t.createAt(copyPath(t));
-		expect(t.trashedPaths()).toEqual([copyPath(t)]);
+		expect(t.writeBinary).toHaveBeenCalledTimes(2);
 	});
 });

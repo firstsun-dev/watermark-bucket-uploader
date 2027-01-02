@@ -152,9 +152,9 @@ function insertResults(
 			return undefined;
 		}
 		editor.transaction({ changes: [{ from: cursorPos, text }] });
+		if (!isInserted()) throw new Error("The note could not be edited, so nothing was inserted.");
 	}
 	if (uploadedCount === results.length) {
-		if (!isInserted()) throw new Error("The link could not be inserted.");
 		new Notice("All files uploaded successfully");
 		return isInserted;
 	}

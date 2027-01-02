@@ -117,6 +117,8 @@ Watermarking is off by default and can be disabled entirely — skip this sectio
 | Command Palette → `Upload image` | Pick a local file to upload manually |
 | Auto-upload on create | Any image added to your vault is uploaded and removed locally |
 
+Auto-upload removes the local file only if the open note has exactly one embed of it, which the uploaded link replaces, and no other reference is found. Otherwise the local file and its links are kept.
+
 ## Privacy and security
 
 - **Local storage** — bucket credentials are stored locally in the plugin's data folder inside your vault, and are only ever sent to the storage endpoint you configured.

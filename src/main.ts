@@ -7,6 +7,7 @@ import { minimatch } from "minimatch";
 import { R2UploaderSettings, DEFAULT_SETTINGS, R2UploaderSettingTab, PasteFunction } from "./settings";
 import { createS3Client } from "./uploader";
 import { pasteHandler } from "./pasteHandler";
+import { findReferences, isLinkedElsewhere } from "./localLinks";
 import { consumeOwnWrite, trackOwnWrite } from "./ownWrites";
 
 const AUTO_UPLOAD_DELAY = 50;
@@ -119,27 +120,35 @@ export default class R2UploaderPlugin extends Plugin {
 				new Notice(`Kept ${file.name}: its new link could not be confirmed in the note.`);
 				return;
 			}
-			const content = activeView.editor.getValue();
-			const vaultWithConfig = this.app.vault as unknown as { getConfig(key: string): boolean };
-			const useMarkdownLinks = vaultWithConfig.getConfig("useMarkdownLinks");
-			
-			const obsidianLink = useMarkdownLinks
-				? `![](${file.name.split(" ").join("%20")})`
-				: `![[${file.name}]]`;
-				
-			const position = content.indexOf(obsidianLink);
-			if (position !== -1) {
-				const from = activeView.editor.offsetToPos(position);
-				const to = activeView.editor.offsetToPos(position + obsidianLink.length);
-				activeView.editor.replaceRange("", from, to);
-			} else {
-				new Notice(`Failed to find: ${obsidianLink}`);
+			const keepReason = this.removeOldLink(file, target);
+			if (keepReason) {
+				new Notice(`Uploaded ${file.name} but kept the local file: ${keepReason}`);
+				return;
 			}
 			await this.app.fileManager.trashFile(file);
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
 			new Notice(`Error processing file: ${message}`);
 		}
+	}
+
+	/**
+	 * Removes the note's link to the uploaded file, only if it is the file's single reference.
+	 * Returns why the local file must be kept, or undefined if nothing refers to it any more.
+	 */
+	private removeOldLink(file: TFile, { editor, infoFile }: UploadTarget): string | undefined {
+		if (!infoFile) return "the open note is unknown.";
+		const { metadataCache } = this.app;
+		if (isLinkedElsewhere(file, infoFile.path, metadataCache)) return "another note links to it.";
+
+		const find = () => findReferences(editor.getValue(), file, (path) => metadataCache.getFirstLinkpathDest(path, infoFile.path));
+		const { embeds, hasOther } = find();
+		if (hasOther || embeds.length > 1) return "the note has other references to it.";
+		if (embeds.length === 0) return "no link to it was found in the note.";
+
+		editor.replaceRange("", editor.offsetToPos(embeds[0].from), editor.offsetToPos(embeds[0].to));
+		const left = find();
+		return left.hasOther || left.embeds.length > 0 ? "its old link could not be removed." : undefined;
 	}
 
 	onunload() {}
