@@ -1,12 +1,12 @@
 import { getLinkpath, MetadataCache, TFile } from "obsidian";
 
-interface Range {
+export interface Range {
 	from: number;
 	to: number;
 }
 
-interface FileReferences {
-	/** Embeds in normal text, which can be removed without losing anything else. */
+export interface FileReferences {
+	/** Embeds in normal text, which can be replaced without losing anything else. */
 	embeds: Range[];
 	/** Whether anything else refers, or may refer, to the file. */
 	hasOther: boolean;

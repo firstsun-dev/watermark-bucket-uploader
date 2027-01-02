@@ -117,7 +117,7 @@ Watermarking is off by default and can be disabled entirely — skip this sectio
 | Command Palette → `Upload image` | Pick a local file to upload manually |
 | Auto-upload on create | Any image added to your vault is uploaded and removed locally |
 
-Auto-upload removes the local file only if the open note has exactly one embed of it, which the uploaded link replaces, and no other reference is found. Otherwise the local file and its links are kept.
+Auto-upload replaces every embed of the image in the open note with the uploaded link, or inserts the link at the cursor if there is none. The local file is removed only if exactly one embed was replaced and no other reference is found.
 
 ## Privacy and security
 

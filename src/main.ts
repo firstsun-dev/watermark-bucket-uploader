@@ -6,12 +6,15 @@ import { S3Client } from "@aws-sdk/client-s3";
 import { minimatch } from "minimatch";
 import { R2UploaderSettings, DEFAULT_SETTINGS, R2UploaderSettingTab, PasteFunction } from "./settings";
 import { createS3Client } from "./uploader";
-import { pasteHandler } from "./pasteHandler";
-import { findReferences, isLinkedElsewhere } from "./localLinks";
+import { AutoUpload, InsertedLinks, pasteHandler } from "./pasteHandler";
+import { FileReferences, findReferences, isLinkedElsewhere } from "./localLinks";
 import { consumeOwnWrite, trackOwnWrite } from "./ownWrites";
 
 const AUTO_UPLOAD_DELAY = 50;
+const EMBED_WAIT = 3000;
 const IMAGE_EXT_REGEX = /\.(jpg|jpeg|png|gif|webp)$/i;
+
+const delay = (ms: number) => new Promise<void>((resolve) => window.setTimeout(resolve, ms));
 
 /** The note an upload was started in, captured before any wait. */
 interface UploadTarget {
@@ -110,17 +113,20 @@ export default class R2UploaderPlugin extends Plugin {
 				return;
 			}
 
-			const isLinkInNote = await this.runPasteHandler(null, activeView.editor, activeView, newFile);
-			if (!isLinkInNote) return;
-			
-			// Wait for the editor to update with the new Obsidian link
-			await new Promise((resolve) => window.setTimeout(resolve, AUTO_UPLOAD_DELAY));
-			
-			if (!this.isTargetOpen(target) || !isLinkInNote()) {
+			const links = await this.uploadTo(target, null, {
+				file: newFile,
+				waitForEmbed: () => this.waitForEmbed(file, target),
+				findEmbeds: () => this.findReferencesInNote(file, target).embeds,
+			});
+			if (!links) return;
+
+			// Leave time for an undo or another edit before removing the local file
+			await delay(AUTO_UPLOAD_DELAY);
+			if (!this.isTargetOpen(target) || !links.isInNote()) {
 				new Notice(`Kept ${file.name}: its new link could not be confirmed in the note.`);
 				return;
 			}
-			const keepReason = this.removeOldLink(file, target);
+			const keepReason = this.getKeepReason(file, target, links.replacedCount);
 			if (keepReason) {
 				new Notice(`Uploaded ${file.name} but kept the local file: ${keepReason}`);
 				return;
@@ -132,23 +138,30 @@ export default class R2UploaderPlugin extends Plugin {
 		}
 	}
 
+	private findReferencesInNote(file: TFile, { editor, infoFile }: UploadTarget): FileReferences {
+		const notePath = infoFile?.path ?? "";
+		return findReferences(editor.getValue(), file, (path) => this.app.metadataCache.getFirstLinkpathDest(path, notePath));
+	}
+
 	/**
-	 * Removes the note's link to the uploaded file, only if it is the file's single reference.
-	 * Returns why the local file must be kept, or undefined if nothing refers to it any more.
+	 * When a file is dropped or pasted, Obsidian may create it first and add its embed later.
+	 * Waits for the embed for a limited time, because some files are never embedded.
 	 */
-	private removeOldLink(file: TFile, { editor, infoFile }: UploadTarget): string | undefined {
-		if (!infoFile) return "the open note is unknown.";
-		const { metadataCache } = this.app;
-		if (isLinkedElsewhere(file, infoFile.path, metadataCache)) return "another note links to it.";
+	private async waitForEmbed(file: TFile, target: UploadTarget): Promise<void> {
+		for (let waited = 0; waited < EMBED_WAIT; waited += AUTO_UPLOAD_DELAY) {
+			if (!this.isTargetOpen(target) || this.findReferencesInNote(file, target).embeds.length > 0) return;
+			await delay(AUTO_UPLOAD_DELAY);
+		}
+	}
 
-		const find = () => findReferences(editor.getValue(), file, (path) => metadataCache.getFirstLinkpathDest(path, infoFile.path));
-		const { embeds, hasOther } = find();
-		if (hasOther || embeds.length > 1) return "the note has other references to it.";
-		if (embeds.length === 0) return "no link to it was found in the note.";
-
-		editor.replaceRange("", editor.offsetToPos(embeds[0].from), editor.offsetToPos(embeds[0].to));
-		const left = find();
-		return left.hasOther || left.embeds.length > 0 ? "its old link could not be removed." : undefined;
+	/** Returns why the local file must be kept, or undefined if its only reference was replaced. */
+	private getKeepReason(file: TFile, target: UploadTarget, replacedCount: number): string | undefined {
+		if (!target.infoFile) return "the open note is unknown.";
+		if (replacedCount === 0) return "no embed of it was found in the note.";
+		if (isLinkedElsewhere(file, target.infoFile.path, this.app.metadataCache)) return "another note links to it.";
+		const { embeds, hasOther } = this.findReferencesInNote(file, target);
+		if (replacedCount > 1 || hasOther || embeds.length > 0) return "the note had other references to it.";
+		return undefined;
 	}
 
 	onunload() {}
@@ -192,16 +205,15 @@ export default class R2UploaderPlugin extends Plugin {
 		ev: ClipboardEvent | DragEvent | Event | null,
 		editor: Editor,
 		info?: MarkdownView | MarkdownFileInfo,
-		directFile?: File,
-	): Promise<(() => boolean) | undefined> {
-		return this.uploadTo(this.captureTarget(editor, info), ev, directFile);
+	): Promise<InsertedLinks | undefined> {
+		return this.uploadTo(this.captureTarget(editor, info), ev);
 	}
 
 	private uploadTo(
 		target: UploadTarget,
 		ev: ClipboardEvent | DragEvent | Event | null,
-		directFile?: File,
-	): Promise<(() => boolean) | undefined> {
+		autoUpload?: AutoUpload,
+	): Promise<InsertedLinks | undefined> {
 		const adapter = this.app.vault.adapter;
 		const getFilePath = "getFilePath" in adapter
 			? (path: string) => (adapter as unknown as { getFilePath(p: string): string }).getFilePath(path)
@@ -229,7 +241,7 @@ export default class R2UploaderPlugin extends Plugin {
 			(...args) => this.log(...args),
 			() => this.saveSettings(),
 			() => this.isTargetOpen(target),
-			directFile,
+			autoUpload,
 		);
 	}
 }

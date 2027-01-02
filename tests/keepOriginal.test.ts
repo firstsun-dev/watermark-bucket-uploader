@@ -39,18 +39,23 @@ function resolveLink(files: TFile[], linkpath: string, sourcePath: string): TFil
 		?? null;
 }
 
+interface Change { from: { ch: number }; to?: { ch: number }; text: string }
+
+/** Keeps the text and the cursor as CodeMirror does: all changes of a transaction use the positions before it. */
 function makeEditor(initial: string) {
 	const editor = {
 		text: initial,
-		getCursor: () => ({ line: 0, ch: 0 }),
+		cursor: 0,
+		getCursor: () => ({ line: 0, ch: editor.cursor }),
 		getValue: () => editor.text,
 		offsetToPos: (ch: number) => ({ line: 0, ch }),
-		replaceRange: vi.fn((text: string, from: { ch: number }, to: { ch: number }) => {
-			editor.text = editor.text.slice(0, from.ch) + text + editor.text.slice(to.ch);
-		}),
-		transaction: vi.fn((tx: { changes: { from: { ch: number }; text: string }[] }) => {
-			const { from, text } = tx.changes[0];
-			editor.text = editor.text.slice(0, from.ch) + text + editor.text.slice(from.ch);
+		replaceRange: (text: string, from: { ch: number }, to: { ch: number }) => editor.transaction({ changes: [{ from, to, text }] }),
+		transaction: vi.fn((tx: { changes: Change[] }) => {
+			for (const { from, to = from, text } of [...tx.changes].sort((a, b) => b.from.ch - a.from.ch)) {
+				editor.text = editor.text.slice(0, from.ch) + text + editor.text.slice(to.ch);
+				if (editor.cursor >= to.ch && editor.cursor > from.ch) editor.cursor += text.length - (to.ch - from.ch);
+				else if (editor.cursor > from.ch) editor.cursor = from.ch;
+			}
 		}),
 	};
 	return editor;
@@ -110,6 +115,8 @@ function setup(overrides: Partial<R2UploaderSettings> = {}, noteText = NOTE, ima
 	}) as unknown as PluginInternals;
 
 	return {
+		/** The note with each uploaded link shortened to NEW. */
+		shownText: () => editor.text.replace(/!\[image\]\((?:http:\/\/127\.0\.0\.1:9|copies)\/\S+?\.png\)/g, "NEW"),
 		plugin, editor, view, note, other, open, files, metadataCache, trashFile, writeBinary, readBinary,
 		create: () => plugin.handleFileCreate(image),
 		createAt: (path: string) => {
@@ -149,12 +156,13 @@ function setup(overrides: Partial<R2UploaderSettings> = {}, noteText = NOTE, ima
 	};
 }
 
-const REMOTE_LINK = /^!\[image\]\(http:\/\/127\.0\.0\.1:9\/fake-bucket\/\S+\.png\)before {2}after$/;
+const REMOTE_LINK = /^before !\[image\]\(http:\/\/127\.0\.0\.1:9\/fake-bucket\/\S+\.png\) after$/;
 
 beforeEach(() => {
 	notices.length = 0;
 	requestUrl.mockReset().mockResolvedValue(OK);
-	vi.stubGlobal("window", globalThis);
+	// Only the plugin waits through window, so its waits run ten times faster
+	vi.stubGlobal("window", { setTimeout: (callback: () => void, ms: number) => setTimeout(callback, ms / 10) });
 	vi.spyOn(console, "error").mockImplementation(() => {});
 	vi.spyOn(console, "warn").mockImplementation(() => {});
 });
@@ -295,7 +303,7 @@ describe("auto-upload on create: link not in the original note keeps the origina
 			const insert = t.editor.transaction.getMockImplementation()!;
 			t.editor.transaction.mockImplementation((tx) => {
 				insert(tx);
-				expect(t.editor.text).toBe(existing + text);
+				expect(t.editor.text).toBe(`before ${existing} after ${existing}`);
 				setTimeout(() => { t.editor.text = text; }, 0);
 			});
 			await t.create();
@@ -338,7 +346,7 @@ describe("auto-upload on create: success", () => {
 		await t.create();
 		expect(t.writeBinary).toHaveBeenCalledTimes(1);
 		expect(requestUrl).not.toHaveBeenCalled();
-		t.expectReplaced(/^!\[image\]\(copies\/\S+\.png\)before {2}after$/);
+		t.expectReplaced(/^before !\[image\]\(copies\/\S+\.png\) after$/);
 	});
 });
 
@@ -384,9 +392,6 @@ async function run(t: ReturnType<typeof setup>, type: string, files: File[], whi
 }
 
 describe("auto-upload on create: old link", () => {
-	const NEW = "![image](http://127.0.0.1:9/fake-bucket/";
-	const withoutNewLink = (text: string) => text.replace(/!\[image\]\(http:\/\/127\.0\.0\.1:9\/\S+?\.png\)/, "");
-
 	it.each([
 		["wikilink", "![[image.png]]"],
 		["wikilink with path", "![[Assets/image.png]]"],
@@ -400,11 +405,10 @@ describe("auto-upload on create: old link", () => {
 		["Markdown link with relative path", "![](../Assets/image.png)"],
 		["Markdown link with title", '![x](Assets/image.png "Title")'],
 		["Markdown link in angle brackets", "![x](<Assets/image.png>)"],
-	])("is removed and nothing else changes: %s", async (_name, link) => {
+	])("is replaced in place and nothing else changes: %s", async (_name, link) => {
 		const t = setup({}, `a ${link} b [[foo]] ![[other.png]]`);
 		await t.create();
-		expect(t.editor.text.startsWith(NEW)).toBe(true);
-		expect(withoutNewLink(t.editor.text)).toBe("a  b [[foo]] ![[other.png]]");
+		expect(t.shownText()).toBe("a NEW b [[foo]] ![[other.png]]");
 		expect(t.trashedPaths()).toEqual(["Assets/image.png"]);
 	});
 
@@ -415,47 +419,50 @@ describe("auto-upload on create: old link", () => {
 		["percent sign", "Assets/100%.png", "![](<100%.png>)"],
 		["encoded hash", "Assets/a#b.png", "![](a%23b.png)"],
 		["non-ASCII name", "附件/圖片 1.png", "![](%E9%99%84%E4%BB%B6/%E5%9C%96%E7%89%87%201.png)"],
-	])("is removed for a file name with special characters: %s", async (_name, path, link) => {
+	])("is replaced for a file name with special characters: %s", async (_name, path, link) => {
 		const t = setup({}, `a ${link} b`, path);
 		t.metadataCache.getFirstLinkpathDest = (linkpath) =>
 			t.files.find((f) => f.path === linkpath || f.path.endsWith(`/${linkpath}`)) ?? null;
 		await t.create();
-		expect(withoutNewLink(t.editor.text)).toBe("a  b");
+		expect(t.shownText()).toBe("a NEW b");
 		expect(t.trashedPaths()).toEqual([path]);
 	});
 
-	async function expectLocalFileKept(t: ReturnType<typeof setup>, text: string) {
+	async function expectLocalFileKept(t: ReturnType<typeof setup>, expected: string) {
+		t.editor.cursor = t.editor.text.length; // inserting first would break properties
 		await t.create();
 		expect.soft(t.trashFile).not.toHaveBeenCalled();
-		expect.soft(t.editor.text).toContain(NEW);
-		expect.soft(withoutNewLink(t.editor.text)).toBe(text);
+		expect.soft(t.shownText()).toBe(expected);
 		expect.soft(notices.some((n) => n.startsWith("Uploaded image.png but kept the local file"))).toBe(true);
 	}
 
 	it.each([
+		["two embeds", "![[image.png]] and ![](Assets/image.png)", "NEW and NEW"],
+		["an embed and a plain link", "![[image.png]] and [[image.png|photo]]", "NEW and [[image.png|photo]]"],
+		["an embed and a reference definition", "![[image.png]]\n\n[photo]: Assets/image.png", "NEW\n\n[photo]: Assets/image.png"],
+		["an embed and a code block", "![[image.png]]\n```\n![[image.png]]\n```", "NEW\n```\n![[image.png]]\n```"],
+	])("every embed is replaced in place but the original is kept: %s", async (_name, text, expected) => {
+		await expectLocalFileKept(setup({}, text), expected);
+	});
+
+	it.each([
 		["no link", "no link here"],
-		["two links", "![[image.png]] and ![](Assets/image.png)"],
 		["a link that is not an embed", "see [the photo](Assets/image.png)"],
-		["an embed and a plain link", "![[image.png]] and [[image.png|photo]]"],
 		["HTML image", '<img src="Assets/image.png">'],
-		["an embed and a reference definition", "![[image.png]]\n\n[photo]: Assets/image.png"],
 		["a link in properties", '---\ncover: "![[image.png]]"\n---\ntext'],
 		["a link in a code block", "```\n![[image.png]]\n```\ntext"],
 		["a link in a code block in a list", "- ~~~md\n  ![[image.png]]\n  ~~~\n- text"],
 		["a link after a shorter fence in a code block", "````\n```\n![[image.png]]\n````\ntext"],
 		["a link in inline code", "use `![[image.png]]` here"],
-	])("original and its links are kept: %s", async (_name, text) => {
-		const t = setup({}, text);
-		t.editor.getCursor = () => ({ line: 0, ch: text.length }); // inserting first would break properties
-		await expectLocalFileKept(t, text);
+	])("without an embed the new link goes to the cursor and the original is kept: %s", async (_name, text) => {
+		await expectLocalFileKept(setup({}, text), `${text}NEW`);
 	});
 
-	it("an embed after properties and a code block is removed", async () => {
+	it("an embed after properties and a code block is replaced", async () => {
 		const before = "---\ntags: a\n---\n```js\ncode\n```\n";
 		const t = setup({}, `${before}![[image.png]]`);
-		t.editor.getCursor = () => ({ line: 0, ch: before.length });
 		await t.create();
-		expect(withoutNewLink(t.editor.text)).toBe(before);
+		expect(t.shownText()).toBe(`${before}NEW`);
 		expect(t.trashedPaths()).toEqual(["Assets/image.png"]);
 	});
 
@@ -463,21 +470,21 @@ describe("auto-upload on create: old link", () => {
 		const text = "![[Other/image.png]] ![[image.png]]";
 		const t = setup({}, text);
 		t.files.unshift(makeFile("Other/image.png"));
-		await expectLocalFileKept(t, text); // both links lead to the other file
+		await expectLocalFileKept(t, `${text}NEW`); // both links lead to the other file
 	});
 
 	it("only the link to the created file is removed among files with the same name", async () => {
 		const t = setup({}, "![[Other/image.png]] ![[Assets/image.png]]");
 		t.files.unshift(makeFile("Other/image.png"));
 		await t.create();
-		expect(withoutNewLink(t.editor.text)).toBe("![[Other/image.png]] ");
+		expect(t.shownText()).toBe("![[Other/image.png]] NEW");
 		expect(t.trashedPaths()).toEqual(["Assets/image.png"]);
 	});
 
 	it("original is kept while the new file is not indexed", async () => {
 		const t = setup();
 		t.files.length = 0;
-		await expectLocalFileKept(t, NOTE);
+		await expectLocalFileKept(t, `${NOTE}NEW`);
 	});
 
 	it.each(["resolvedLinks", "unresolvedLinks"] as const)("original is kept when another note links to it: %s", async (key) => {
@@ -486,13 +493,7 @@ describe("auto-upload on create: old link", () => {
 			"Notes/foo.md": { "Assets/image.png": 1 },
 			"Notes/other.md": { [key === "resolvedLinks" ? "Assets/image.png" : "image.png"]: 1 },
 		};
-		await expectLocalFileKept(t, NOTE);
-	});
-
-	it("original is kept when the editor silently drops the removal", async () => {
-		const t = setup();
-		t.editor.replaceRange.mockImplementation(() => {});
-		await expectLocalFileKept(t, NOTE);
+		await expectLocalFileKept(t, "before NEW after");
 	});
 
 	it("handles a long note with unclosed brackets quickly", async () => {
@@ -500,6 +501,118 @@ describe("auto-upload on create: old link", () => {
 		const start = performance.now();
 		await setup({}, text).create();
 		expect(performance.now() - start).toBeLessThan(2000);
+	});
+});
+
+describe("auto-upload on create: position of the new link", () => {
+	const LINES = "# Test\n\n![[one.png]]\n\n![](Assets/two.png)\n\n![[three.png]]\n\nAfter\n";
+	const names = ["one", "two", "three"];
+	const createAll = (t: ReturnType<typeof setup>) => Promise.all(names.map((name) => t.createAt(`Assets/${name}.png`)));
+	/** The sequence numbers of the uploaded links, in the order they appear in the note. */
+	const order = (t: ReturnType<typeof setup>) => Array.from(t.editor.text.matchAll(/\/(\d{4})_\d+\.png\)/g), (m) => m[1]);
+
+	it.each(["before", "after"])("replaces the old link, not the cursor position, in one edit: cursor %s", async (side) => {
+		const t = setup({}, "Before\n\n![[image.png]]\n\nAfter\n");
+		const word = side === "before" ? "fore" : "ter";
+		t.editor.cursor = t.editor.text.indexOf(word);
+		await t.create();
+		expect(t.shownText()).toBe("Before\n\nNEW\n\nAfter\n");
+		expect(t.editor.text.slice(t.editor.cursor).startsWith(word)).toBe(true);
+		expect(t.editor.transaction).toHaveBeenCalledTimes(1);
+		expect(t.trashedPaths()).toEqual(["Assets/image.png"]);
+	});
+
+	it.each([[[0, 1, 2]], [[2, 1, 0]], [[1, 2, 0]]])("three images stay in place when uploads finish in order %j", async (finish) => {
+		const pending = new Map<string, () => void>();
+		requestUrl.mockImplementation(({ url }: { url: string }) => new Promise((resolve) => {
+			pending.set(/\/(\d{4})_/.exec(url)?.[1] ?? "", () => resolve(OK));
+		}));
+		const t = setup({}, LINES);
+		t.editor.cursor = t.editor.text.indexOf("\n\nAfter");
+		const created = createAll(t);
+		await vi.waitFor(() => expect(pending.size).toBe(3));
+		for (const index of finish) {
+			pending.get(`000${index}`)?.();
+			await wait(10);
+		}
+		await created;
+		expect(t.shownText()).toBe("# Test\n\nNEW\n\nNEW\n\nNEW\n\nAfter\n");
+		expect(order(t)).toEqual(["0000", "0001", "0002"]);
+		expect(t.trashedPaths().sort()).toEqual(["Assets/one.png", "Assets/three.png", "Assets/two.png"]);
+	});
+
+	it("three images finishing at the same time stay in place with localUpload", async () => {
+		const t = setup({ localUpload: true, localUploadFolder: "copies" }, LINES);
+		await createAll(t);
+		expect(t.shownText()).toBe("# Test\n\nNEW\n\nNEW\n\nNEW\n\nAfter\n");
+		expect(order(t)).toEqual(["0000", "0001", "0002"]);
+		expect(t.trashFile).toHaveBeenCalledTimes(3);
+	});
+
+	it.each([
+		["text added before the link", "new text before ![[image.png]] after", "new text before NEW after"],
+		["text removed before the link", "![[image.png]] after", "NEW after"],
+		["link moved and resized", "after\n![[Assets/image.png|300]] before", "after\nNEW before"],
+		["link duplicated", "![[image.png]] ![[image.png]]", "NEW NEW"],
+	])("uses the note as it is when the upload ends: %s", async (_name, edited, expected) => {
+		const t = setup();
+		requestUrl.mockImplementation(() => { t.editor.text = edited; return Promise.resolve(OK); });
+		await t.create();
+		expect(t.shownText()).toBe(expected);
+	});
+
+	it("without a link, uses the cursor as it is when the upload ends", async () => {
+		const t = setup({}, "text");
+		requestUrl.mockImplementation(() => {
+			t.editor.text = "longer text";
+			t.editor.cursor = 7;
+			return Promise.resolve(OK);
+		});
+		await t.create();
+		expect(t.shownText()).toBe("longer NEWtext");
+		expect(t.trashFile).not.toHaveBeenCalled();
+	});
+
+	describe.each([["remote", {}], ["localUpload", { localUpload: true, localUploadFolder: "copies" }]])("Obsidian adds the link after the upload: %s", (_name, settings) => {
+		it("waits for it instead of inserting a second image", async () => {
+			const t = setup(settings, "a  b");
+			const created = t.create();
+			await wait(60);
+			expect(t.editor.text).toBe("a  b");
+			t.editor.text = "a ![[image.png]] b";
+			await created;
+			expect(t.shownText()).toBe("a NEW b");
+			expect(t.trashedPaths()).toEqual(["Assets/image.png"]);
+		});
+
+		it("for three images", async () => {
+			const t = setup(settings, "");
+			const created = createAll(t);
+			await wait(60);
+			t.editor.text = LINES;
+			await created;
+			expect(t.shownText()).toBe("# Test\n\nNEW\n\nNEW\n\nNEW\n\nAfter\n");
+			expect(order(t)).toEqual(["0000", "0001", "0002"]);
+		});
+	});
+
+	it("does not edit another note opened while waiting for the link", async () => {
+		const t = setup({}, "no link yet");
+		const created = t.create();
+		await wait(60);
+		t.switchNoteInSameTab();
+		await created;
+		expect(t.editor.text).toBe(OTHER_NOTE);
+		expect(t.trashFile).not.toHaveBeenCalled();
+	});
+
+	it("a failed upload does not wait for a link", async () => {
+		requestUrl.mockRejectedValue(new Error("Request failed, status 403"));
+		const t = setup({}, "no link");
+		const start = performance.now();
+		await t.create();
+		expect(performance.now() - start).toBeLessThan(200);
+		expect(t.editor.text).toBe("no link");
 	});
 });
 
