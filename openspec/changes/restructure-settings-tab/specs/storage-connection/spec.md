@@ -51,22 +51,63 @@ When access key, secret key, region, bucket and, if a custom endpoint is in use,
 - **AND** a hint says that requests go to that endpoint and how to turn it off
 
 ### Requirement: No fallback to another provider
-When a preset turns on the custom endpoint and no endpoint has been entered, uploads SHALL fail instead of being sent to the default AWS endpoint.
+After the user selects a provider other than AWS S3, or turns on the custom endpoint, uploads SHALL fail while the custom endpoint is on and blank. They SHALL NOT be sent to the default AWS endpoint. This applies whether the custom endpoint was on before the selection or not. Loading or viewing settings SHALL NOT change a saved blank endpoint.
 
 #### Scenario: Upload before the endpoint is entered
 - **WHEN** a new user selects MinIO, fills everything except the endpoint, and pastes an image
 - **THEN** no request is sent to any AWS host
 
+#### Scenario: Custom endpoint already on and blank
+- **WHEN** a saved setup has the custom endpoint on and an empty endpoint, and the user selects MinIO and uploads an image
+- **THEN** the upload fails and no request is sent to any AWS host
+
+#### Scenario: Going back to AWS
+- **WHEN** the user then selects AWS S3
+- **THEN** the custom endpoint is turned off and uploads go to AWS S3 again
+
+#### Scenario: Custom endpoint turned on by hand
+- **WHEN** the user turns on the custom endpoint without entering one, and uploads an image
+- **THEN** the upload fails and no request is sent to any AWS host
+
+#### Scenario: Upgrade without choosing a provider
+- **WHEN** a saved setup has the custom endpoint on and an empty endpoint, and the user only opens and closes settings
+- **THEN** the saved data and the upload destination are unchanged
+
+### Requirement: Destination mismatch is visible
+When the saved endpoint does not match the selected provider, the Storage section SHALL show a hint that names the host requests go to. The hint SHALL follow the provider table in the design and SHALL NOT block saving, testing or uploading. An unrecognized host SHALL NOT be described as an error.
+
+#### Scenario: R2 endpoint kept after selecting B2
+- **WHEN** a complete setup uses a Cloudflare R2 endpoint and the user selects Backblaze B2
+- **THEN** the endpoint is kept
+- **AND** a hint names the R2 host and says that it belongs to Cloudflare R2
+
+#### Scenario: B2 endpoint kept after selecting R2
+- **WHEN** a complete setup uses a Backblaze B2 endpoint and the user selects Cloudflare R2
+- **THEN** a hint names the B2 host and says that it belongs to Backblaze B2
+
+#### Scenario: Custom domain
+- **WHEN** Cloudflare R2 is selected and the endpoint is `https://storage.example.com/`
+- **THEN** a hint names `storage.example.com` and says that it can be ignored for an own domain or proxy
+- **AND** the connection test and uploads remain available
+
+#### Scenario: Provider without a known address
+- **WHEN** MinIO is selected and the endpoint is `https://storage.example.com/`
+- **THEN** no mismatch hint is shown
+
 ### Requirement: Test checks required fields first
-The connection test SHALL check access key, secret key, region, bucket and, when a custom endpoint is in use, the endpoint. If any has an error, it SHALL show every error, move focus to the first, and send no request.
+The connection test SHALL first save acceptable pending edits, then check access key, secret key, region, bucket and, when a custom endpoint is in use, the endpoint. If any has an error, it SHALL show every error, move focus to the first, and send no request.
 
 #### Scenario: Missing bucket and secret key
 - **WHEN** the user runs the test with bucket and secret key blank
-- **THEN** both fields show an error and the first in visual order has focus
+- **THEN** both fields show an error, the first in visual order has focus, and its error is announced
 - **AND** no network request is sent and the previous connection state is kept
 
+#### Scenario: Testing with an unfinished edit
+- **WHEN** the user types a new acceptable bucket name and runs the test
+- **THEN** the new name is saved and tested
+
 ### Requirement: Connection result stays visible
-The Storage section SHALL always show one of these states as text: not tested, testing, successful, failed, needs retest. A finished result SHALL include the time of the test and the bucket, and SHALL stay until settings change, a new test starts, or the plugin is unloaded.
+The Storage section SHALL always show one of these states as text: not tested, testing, successful, failed, needs retest. A finished result SHALL include the time, the bucket and the destination host, and SHALL stay until saved connection settings change, a new test starts, or the plugin is unloaded.
 
 #### Scenario: Result after reopening settings
 - **WHEN** a test succeeds and the user closes and reopens settings without changing them
@@ -76,39 +117,61 @@ The Storage section SHALL always show one of these states as text: not tested, t
 - **WHEN** a test has succeeded and Obsidian restarts
 - **THEN** the state is not tested
 
+#### Scenario: Destination host
+- **WHEN** a test finishes for an endpoint with a port and a path, with path-style on or off
+- **THEN** the result shows the endpoint's host and port without the bucket prefix, path, query or user information
+- **AND** the request was sent to that host, with at most the bucket name in front of it
+
 #### Scenario: What success means
 - **WHEN** a test succeeds
 - **THEN** the message says that the bucket was reached
 - **AND** it does not claim that uploads or public links were verified
 
 ### Requirement: Changed settings require a retest
-The state SHALL be needs retest whenever the last finished test used a different access key, secret key, region, bucket, effective endpoint or path-style option than the current one. Other settings SHALL NOT affect the state.
+The state SHALL be needs retest whenever the last finished test used a different access key, secret key, region, bucket, effective endpoint or path-style option than the saved one. Text being typed and other settings SHALL NOT affect the state.
 
 #### Scenario: Editing a credential after success
-- **WHEN** the last test succeeded and the user changes the secret key
-- **THEN** the state becomes needs retest
+- **WHEN** the last test succeeded and the user types a different secret key
+- **THEN** the state stays successful while typing
+- **AND** it becomes needs retest when the edit is saved
 
 #### Scenario: Editing during a test
-- **WHEN** the user changes the bucket while a test is running
+- **WHEN** the user saves a different bucket while a test is running
 - **THEN** the state is needs retest when the test finishes, whatever its result
 
 #### Scenario: Unrelated setting
-- **WHEN** the last test succeeded and the user changes the bucket folder or the custom image URL
+- **WHEN** the last test succeeded and the user saves a different bucket folder or the custom image URL
 - **THEN** the state stays successful
 
 #### Scenario: Restoring the tested value
-- **WHEN** the user changes the bucket after a successful test and then restores the tested name
+- **WHEN** the user saves a different bucket after a successful test and then saves the tested name again
 - **THEN** the earlier result is shown again with its original time
 
 ### Requirement: Test always finishes
-Only one connection test SHALL run at a time, and a test SHALL end as failed if there is no response within 15 seconds.
+Only one connection test SHALL run at a time, and a test SHALL end as failed if there is no response within 15 seconds. A response that arrives after its test has ended, or after the plugin is unloaded, SHALL be ignored.
 
 #### Scenario: Unresponsive endpoint
 - **WHEN** the endpoint does not respond for 15 seconds
 - **THEN** the state becomes failed with a timeout message and the test can be run again
 
+#### Scenario: Activating the test twice
+- **WHEN** the user activates the test again while it is running
+- **THEN** no second request is sent
+
+#### Scenario: Late response
+- **WHEN** a test times out, a second test finishes, and the response to the first then arrives
+- **THEN** the result of the second test stays
+
+#### Scenario: Response after unloading
+- **WHEN** the plugin is unloaded during a test and the response arrives later
+- **THEN** no result, message or log entry is produced
+
 ### Requirement: Accessible connection status
 The system SHALL announce connection state changes to screen readers without moving focus, and SHALL expose that a test is in progress.
+
+#### Scenario: Test starts
+- **WHEN** a screen reader user starts a test
+- **THEN** the testing state is announced and focus stays on the test control
 
 #### Scenario: Test completes
 - **WHEN** a test started by keyboard finishes
@@ -122,5 +185,5 @@ Messages and logs produced by settings validation and the connection test SHALL 
 - **THEN** the displayed message and the developer console contain a failure category and HTTP status, and not the key
 
 #### Scenario: Saved data
-- **WHEN** a test finishes
-- **THEN** neither its result nor a copy or hash of the tested credentials is added to the saved configuration
+- **WHEN** the saved configuration is compared between the moment pending edits have been saved and the moment the test has finished
+- **THEN** both are identical, so no result and no copy or hash of a credential was added
