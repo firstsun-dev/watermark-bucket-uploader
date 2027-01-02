@@ -10,3 +10,5 @@ export const setIcon = () => {};
 export class TFile {}
 export class MarkdownView {}
 export class Editor {}
+export const normalizePath = (path: string) =>
+	path.replace(/[\\/]+/g, "/").replace(/^\/|\/$/g, "").replace(/[\u00A0\u202F]/g, " ").normalize("NFC") || "/";

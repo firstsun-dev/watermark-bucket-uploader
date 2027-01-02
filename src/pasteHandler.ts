@@ -123,25 +123,29 @@ async function handleFileUpload(
 		return { ok: true, text: wrapFileDependingOnType(url, thisType, "") };
 	} catch (error) {
 		console.error("[R2Uploader]", error);
-		const message = error instanceof Error ? error.message : String(error);
-		// The notice omits the error message, which could contain credentials.
+		// The notice and the note omit the error message, which could contain credentials.
 		new Notice(`Failed to upload ${file.name}. Check your connection and upload settings.`);
-		return { ok: false, text: `Error uploading file: ${message}` };
+		return { ok: false, text: `Upload failed: ${file.name}` };
 	}
 }
 
-/** Inserts the results and reports them. Returns the inserted text only on full success. */
+const countOccurrences = (content: string, text: string) => content.split(text).length - 1;
+
+/** Inserts the results and reports them. Returns a value only on full success. */
 function insertResults(
 	results: (UploadResult | undefined)[],
 	editor: Editor,
 	cursorPos: EditorPosition,
 	isNoteOpen: () => boolean,
 	isAutoUpload: boolean,
-): string | undefined {
+): (() => boolean) | undefined {
 	const uploadedCount = results.filter((r) => r?.ok).length;
-	// Auto-upload keeps the original link on failure, so it inserts no error text
+	// Auto-upload keeps the original link on failure, so it inserts no failure text
 	const insertable = results.filter((r): r is UploadResult => r !== undefined && (r.ok || !isAutoUpload));
 	const text = insertable.map((r) => r.text).join("\n");
+	// The same text may already be in the note, so its presence alone proves nothing
+	const countBefore = countOccurrences(editor.getValue(), text);
+	const isInserted = () => countOccurrences(editor.getValue(), text) > countBefore;
 	if (text) {
 		if (!isNoteOpen()) {
 			new Notice("The note was closed or changed during the upload, so no link was inserted.");
@@ -150,9 +154,9 @@ function insertResults(
 		editor.transaction({ changes: [{ from: cursorPos, text }] });
 	}
 	if (uploadedCount === results.length) {
-		if (!editor.getValue().includes(text)) throw new Error("The link could not be inserted.");
+		if (!isInserted()) throw new Error("The link could not be inserted.");
 		new Notice("All files uploaded successfully");
-		return text;
+		return isInserted;
 	}
 	// A single failed file already has its own notice
 	if (results.length > 1 || !results[0]) {
@@ -163,11 +167,13 @@ function insertResults(
 
 /**
  * Uploads the event's files, or `directFile` for auto-upload, and inserts their links.
- * Returns the inserted text only if every file was uploaded and the insertion succeeded.
+ * Only if every file was uploaded and inserted, returns a function that tells
+ * whether the inserted text is still in the editor.
  */
 export async function pasteHandler(
 	ev: ClipboardEvent | DragEvent | Event | null,
 	editor: Editor,
+	cursorPos: EditorPosition,
 	settings: R2UploaderSettings,
 	s3: S3Client,
 	readBinary: (path: string) => Promise<ArrayBuffer>,
@@ -180,7 +186,7 @@ export async function pasteHandler(
 	saveSettings: () => Promise<void>,
 	isNoteOpen: () => boolean,
 	directFile?: File,
-): Promise<string | undefined> {
+): Promise<(() => boolean) | undefined> {
 	if (ev?.defaultPrevented) return;
 
 	const noteFile = getActiveFile();
@@ -212,10 +218,12 @@ export async function pasteHandler(
 
 	if (files.length === 0) return;
 	if (shouldIgnore()) return;
+	if (!isNoteOpen()) {
+		new Notice("The note was closed or changed before the upload, so nothing was uploaded.");
+		return;
+	}
 	if (ev) ev.preventDefault();
 	new Notice("Uploading files...");
-
-	const cursorPos = editor.getCursor();
 
 	const startSeq = settings.uploadSeq;
 	settings.uploadSeq += files.length;

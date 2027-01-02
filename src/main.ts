@@ -1,15 +1,26 @@
 // Based on jvsteiner/s3-image-uploader (MIT License)
 // Extended with WebP conversion, watermark with live preview, and collapsible settings UI.
 
-import { Editor, MarkdownFileInfo, MarkdownView, Notice, Plugin, TFile } from "obsidian";
+import { Editor, EditorPosition, MarkdownFileInfo, MarkdownView, Notice, Plugin, TFile } from "obsidian";
 import { S3Client } from "@aws-sdk/client-s3";
 import { minimatch } from "minimatch";
 import { R2UploaderSettings, DEFAULT_SETTINGS, R2UploaderSettingTab, PasteFunction } from "./settings";
 import { createS3Client } from "./uploader";
 import { pasteHandler } from "./pasteHandler";
+import { consumeOwnWrite, trackOwnWrite } from "./ownWrites";
 
 const AUTO_UPLOAD_DELAY = 50;
 const IMAGE_EXT_REGEX = /\.(jpg|jpeg|png|gif|webp)$/i;
+
+/** The note an upload was started in, captured before any wait. */
+interface UploadTarget {
+	editor: Editor;
+	cursor: EditorPosition;
+	activeFile: TFile | null;
+	info?: MarkdownView | MarkdownFileInfo;
+	infoFile?: TFile | null;
+	infoEditor?: Editor;
+}
 
 export default class R2UploaderPlugin extends Plugin {
 	settings: R2UploaderSettings;
@@ -22,8 +33,7 @@ export default class R2UploaderPlugin extends Plugin {
 		}
 	}
 
-	shouldIgnoreCurrentFile(): boolean {
-		const noteFile = this.app.workspace.getActiveFile();
+	shouldIgnoreCurrentFile(noteFile = this.app.workspace.getActiveFile()): boolean {
 		if (!noteFile || !this.settings.ignorePattern) return false;
 		return matchesGlobPattern(noteFile.path, this.settings.ignorePattern);
 	}
@@ -56,10 +66,12 @@ export default class R2UploaderPlugin extends Plugin {
 			icon: "image-plus",
 			mobileOnly: false,
 			editorCallback: (editor, info) => {
+				// Another note may open while the file picker is shown
+				const target = this.captureTarget(editor, info);
 				const input = createEl("input");
 				input.type = "file";
 				input.oninput = (event) => {
-					if (event.target) void this.runPasteHandler(event, editor, info);
+					if (event.target) void this.uploadTo(target, event);
 				};
 				input.click();
 				input.remove();
@@ -80,33 +92,34 @@ export default class R2UploaderPlugin extends Plugin {
 	}
 
 	private async handleFileCreate(file: TFile) {
+		if (consumeOwnWrite(file.path)) return;
 		if (this.settings.disableAutoUploadOnCreate) return;
 		if (!IMAGE_EXT_REGEX.test(file.path)) return;
 		
 		const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
 		if (!activeView || this.shouldIgnoreCurrentFile()) return;
 
-		const note = activeView.file;
+		const target = this.captureTarget(activeView.editor, activeView);
 		try {
 			const fileContent = await this.app.vault.readBinary(file);
 			const newFile = new File([fileContent], file.name, { type: `image/${file.extension}` });
 			// Another note may have opened while the image was read
-			if (this.app.workspace.getActiveFile() !== note || !this.isNoteOpen(activeView, note)) {
+			if (this.app.workspace.getActiveFile() !== target.infoFile || !this.isTargetOpen(target)) {
 				new Notice(`Kept ${file.name}: the note was closed or changed before the upload.`);
 				return;
 			}
 
-			const newLink = await this.runPasteHandler(null, activeView.editor, activeView, newFile);
-			if (!newLink) return;
+			const isLinkInNote = await this.runPasteHandler(null, activeView.editor, activeView, newFile);
+			if (!isLinkInNote) return;
 			
 			// Wait for the editor to update with the new Obsidian link
 			await new Promise((resolve) => window.setTimeout(resolve, AUTO_UPLOAD_DELAY));
 			
-			const content = activeView.editor.getValue();
-			if (!this.isNoteOpen(activeView, note) || !content.includes(newLink)) {
+			if (!this.isTargetOpen(target) || !isLinkInNote()) {
 				new Notice(`Kept ${file.name}: its new link could not be confirmed in the note.`);
 				return;
 			}
+			const content = activeView.editor.getValue();
 			const vaultWithConfig = this.app.vault as unknown as { getConfig(key: string): boolean };
 			const useMarkdownLinks = vaultWithConfig.getConfig("useMarkdownLinks");
 			
@@ -143,12 +156,27 @@ export default class R2UploaderPlugin extends Plugin {
 	 * Obsidian reuses a view and its editor when another note opens in the same tab,
 	 * and a closed view's editor is no longer saved. Check before editing after a wait.
 	 */
-	private isNoteOpen(info: MarkdownView | MarkdownFileInfo, note: TFile | null): boolean {
-		if (info.file !== note) return false;
+	private isTargetOpen({ info, infoFile, infoEditor }: UploadTarget): boolean {
+		if (!info) return true;
+		if (info.file !== infoFile || info.editor !== infoEditor) return false;
+		// Other editors, such as canvas cards, have no leaf of their own
 		if (!(info instanceof MarkdownView)) return true;
 		let attached = false;
-		this.app.workspace.iterateAllLeaves((leaf) => { if (leaf === info.leaf) attached = true; });
+		this.app.workspace.iterateAllLeaves((leaf) => {
+			if (leaf === info.leaf && leaf.view === info) attached = true;
+		});
 		return attached;
+	}
+
+	private captureTarget(editor: Editor, info?: MarkdownView | MarkdownFileInfo): UploadTarget {
+		return {
+			editor,
+			cursor: editor.getCursor(),
+			activeFile: this.app.workspace.getActiveFile(),
+			info,
+			infoFile: info?.file,
+			infoEditor: info?.editor,
+		};
 	}
 
 	private runPasteHandler(
@@ -156,22 +184,30 @@ export default class R2UploaderPlugin extends Plugin {
 		editor: Editor,
 		info?: MarkdownView | MarkdownFileInfo,
 		directFile?: File,
-	): Promise<string | undefined> {
-		const note = info?.file ?? null;
+	): Promise<(() => boolean) | undefined> {
+		return this.uploadTo(this.captureTarget(editor, info), ev, directFile);
+	}
+
+	private uploadTo(
+		target: UploadTarget,
+		ev: ClipboardEvent | DragEvent | Event | null,
+		directFile?: File,
+	): Promise<(() => boolean) | undefined> {
 		const adapter = this.app.vault.adapter;
 		const getFilePath = "getFilePath" in adapter
 			? (path: string) => (adapter as unknown as { getFilePath(p: string): string }).getFilePath(path)
 			: null;
 		return pasteHandler(
 			ev,
-			editor,
+			target.editor,
+			target.cursor,
 			this.settings,
 			this.s3,
 			(path) => adapter.readBinary(path),
-			(path, data) => adapter.writeBinary(path, new Uint8Array(data).buffer),
+			(path, data) => trackOwnWrite(path, (normalized) => adapter.writeBinary(normalized, new Uint8Array(data).buffer)),
 			getFilePath,
 			() => {
-				const f = this.app.workspace.getActiveFile();
+				const f = target.activeFile;
 				if (!f) return null;
 				return { name: f.name, basename: f.basename, path: f.path };
 			},
@@ -180,10 +216,10 @@ export default class R2UploaderPlugin extends Plugin {
 				if (!(tfile instanceof TFile)) return undefined;
 				return this.app.metadataCache.getFileCache(tfile)?.frontmatter;
 			},
-			() => this.shouldIgnoreCurrentFile(),
+			() => this.shouldIgnoreCurrentFile(target.activeFile),
 			(...args) => this.log(...args),
 			() => this.saveSettings(),
-			() => !info || this.isNoteOpen(info, note),
+			() => this.isTargetOpen(target),
 			directFile,
 		);
 	}

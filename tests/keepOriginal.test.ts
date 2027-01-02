@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MarkdownView, TFile } from "obsidian";
+import { MarkdownView, normalizePath, TFile } from "obsidian";
 import R2UploaderPlugin from "../src/main";
 import { createS3Client } from "../src/uploader";
 import { DEFAULT_SETTINGS, R2UploaderSettings } from "../src/settings";
@@ -52,8 +52,9 @@ function setup(overrides: Partial<R2UploaderSettings> = {}, noteText = NOTE) {
 	const other = makeFile("Notes/other.md");
 	const image = makeFile("Assets/image.png");
 	const editor = makeEditor(noteText);
-	const leaf = {};
+	const leaf: { view?: unknown } = {};
 	const view = Object.assign(Object.create(MarkdownView.prototype) as MarkdownView, { editor, file: note, leaf });
+	leaf.view = view;
 	const open = { leaves: [leaf] as unknown[], activeFile: note as TFile | null };
 	const trashFile = vi.fn().mockResolvedValue(undefined);
 	const writeBinary = vi.fn().mockResolvedValue(undefined);
@@ -93,8 +94,10 @@ function setup(overrides: Partial<R2UploaderSettings> = {}, noteText = NOTE) {
 	}) as unknown as PluginInternals;
 
 	return {
-		plugin, editor, view, trashFile, writeBinary, readBinary,
+		plugin, editor, view, note, other, open, trashFile, writeBinary, readBinary,
 		create: () => plugin.handleFileCreate(image),
+		createAt: (path: string) => plugin.handleFileCreate(makeFile(path)),
+		trashedPaths: () => trashFile.mock.calls.map(([file]) => (file as TFile).path),
 		// Obsidian reuses the same view and editor when another note opens in the same tab.
 		switchNoteInSameTab: () => {
 			view.file = other;
@@ -106,6 +109,8 @@ function setup(overrides: Partial<R2UploaderSettings> = {}, noteText = NOTE) {
 			open.leaves.push({});
 			open.activeFile = other;
 		},
+		// A non-Markdown view replaces the note in its leaf; the old view keeps its stale state.
+		replaceView: () => { leaf.view = {}; },
 		closeNote: () => {
 			open.leaves = [];
 			open.activeFile = null;
@@ -134,6 +139,7 @@ beforeEach(() => {
 	vi.spyOn(console, "warn").mockImplementation(() => {});
 });
 afterEach(() => {
+	vi.useRealTimers();
 	vi.unstubAllGlobals();
 	vi.restoreAllMocks();
 });
@@ -231,6 +237,53 @@ describe("auto-upload on create: link not in the original note keeps the origina
 		expect(t.editor.text).toBe(OTHER_NOTE);
 	});
 
+	it("another view replaces the note in the same leaf during the upload", async () => {
+		const t = setup();
+		requestUrl.mockImplementation(() => { t.replaceView(); return Promise.resolve(OK); });
+		await t.create();
+		t.expectKept();
+	});
+
+	it("the new link is removed, for example by undo, before the cleanup", async () => {
+		const t = setup();
+		const insert = t.editor.transaction.getMockImplementation()!;
+		t.editor.transaction.mockImplementation((tx) => {
+			insert(tx);
+			setTimeout(() => { t.editor.text = NOTE; }, 0);
+		});
+		await t.create();
+		expect(t.trashFile).not.toHaveBeenCalled();
+		expect(t.editor.text).toBe(NOTE);
+	});
+
+	describe("the same link text was already in the note", () => {
+		const existing = "![image](http://127.0.0.1:9/fake-bucket/0000_20270102030405.png)";
+		const text = `${NOTE} ${existing}`;
+		beforeEach(() => {
+			vi.useFakeTimers({ toFake: ["Date"], now: new Date(2027, 0, 2, 3, 4, 5) });
+		});
+
+		it("insertion silently dropped", async () => {
+			const t = setup({}, text);
+			t.editor.transaction.mockImplementation(() => {});
+			await t.create();
+			t.expectKept(text);
+		});
+
+		it("insertion undone before the cleanup", async () => {
+			const t = setup({}, text);
+			const insert = t.editor.transaction.getMockImplementation()!;
+			t.editor.transaction.mockImplementation((tx) => {
+				insert(tx);
+				expect(t.editor.text).toBe(existing + text);
+				setTimeout(() => { t.editor.text = text; }, 0);
+			});
+			await t.create();
+			expect(t.trashFile).not.toHaveBeenCalled();
+			expect(t.editor.text).toBe(text);
+		});
+	});
+
 	it("the note is closed during the upload", async () => {
 		const t = setup();
 		requestUrl.mockImplementation(() => { t.closeNote(); return Promise.resolve(OK); });
@@ -276,53 +329,56 @@ describe("auto-upload on create: success", () => {
 	});
 });
 
-describe("paste, drop and upload command", () => {
-	const png = (name: string) => new File([new Uint8Array([1])], name, { type: "image/png" });
-	const txt = new File(["x"], "notes.txt", { type: "text/plain" });
-	const makeEvent = (type: string, files: File[]) => ({
-		type, preventDefault: vi.fn(),
-		clipboardData: { files }, dataTransfer: { files }, target: { files },
-	});
-	// Goes through the handlers registered by onload, as Obsidian would.
-	const run = async (t: ReturnType<typeof setup>, type: string, files: File[]) => {
-		const handlers: Record<string, (...args: unknown[]) => void> = {};
-		const on = (name: string, handler: (...args: unknown[]) => void) => { handlers[name] = handler; };
-		const input = { click: () => {}, remove: () => {}, oninput: (_ev: unknown) => {} };
-		vi.stubGlobal("createEl", () => input);
-		const plugin = t.plugin as unknown as {
-			app: { workspace: object; vault: object };
-			settings: R2UploaderSettings;
-			onload(): Promise<void>;
-			runPasteHandler(...args: unknown[]): Promise<unknown>;
-		};
-		Object.assign(plugin.app.workspace, { on });
-		Object.assign(plugin.app.vault, { on });
-		Object.assign(plugin, {
-			loadData: () => Promise.resolve(plugin.settings),
-			addSettingTab: () => {},
-			registerEvent: () => {},
-			addCommand: (command: { editorCallback(...args: unknown[]): void }) => {
-				handlers.command = (...args) => command.editorCallback(...args);
-			},
-		});
-		const pasteRun = vi.spyOn(plugin, "runPasteHandler");
-		await plugin.onload();
-		const event = makeEvent(type, files);
-		if (type === "input") {
-			handlers.command(t.editor, t.view);
-			input.oninput(event);
-		} else {
-			handlers[`editor-${type}`](event, t.editor, t.view);
-		}
-		await pasteRun.mock.results[0].value;
+const png = (name: string) => new File([new Uint8Array([1])], name, { type: "image/png" });
+const makeEvent = (type: string, files: File[]) => ({
+	type, preventDefault: vi.fn(),
+	clipboardData: { files }, dataTransfer: { files }, target: { files },
+});
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Runs an upload through the handlers registered by onload, as Obsidian would. */
+async function run(t: ReturnType<typeof setup>, type: string, files: File[], whilePicking?: () => void, info: unknown = t.view) {
+	const handlers: Record<string, (...args: unknown[]) => void> = {};
+	const on = (name: string, handler: (...args: unknown[]) => void) => { handlers[name] = handler; };
+	const input = { click: () => {}, remove: () => {}, oninput: (_ev: unknown) => {} };
+	vi.stubGlobal("createEl", () => input);
+	const plugin = t.plugin as unknown as {
+		app: { workspace: object; vault: object };
+		settings: R2UploaderSettings;
+		onload(): Promise<void>;
 	};
+	Object.assign(plugin.app.workspace, { on });
+	Object.assign(plugin.app.vault, { on });
+	Object.assign(plugin, {
+		loadData: () => Promise.resolve(plugin.settings),
+		addSettingTab: () => {},
+		registerEvent: () => {},
+		addCommand: (command: { editorCallback(...args: unknown[]): void }) => {
+			handlers.command = (...args) => command.editorCallback(...args);
+		},
+	});
+	await plugin.onload();
+	const event = makeEvent(type, files);
+	if (type === "input") {
+		handlers.command(t.editor, info);
+		whilePicking?.();
+		input.oninput(event);
+	} else {
+		handlers[`editor-${type}`](event, t.editor, info);
+	}
+	await wait(30);
+	return event;
+}
+
+describe("paste, drop and upload command", () => {
+	const txt = new File(["x"], "notes.txt", { type: "text/plain" });
 	const types = ["paste", "drop", "input"];
 
 	it.each(types)("%s: a failed file is not reported as success", async (type) => {
 		requestUrl.mockRejectedValue(new Error("Request failed, status 403"));
 		const t = setup({ uploadOnDrag: true });
 		await run(t, type, [png("a.png")]);
-		expect(t.editor.text).toBe(`Error uploading file: Request failed, status 403${NOTE}`);
+		expect(t.editor.text).toBe(`Upload failed: a.png${NOTE}`);
 		expect(notices).not.toContain(SUCCESS);
 		expect(notices.some((n) => n.includes("a.png"))).toBe(true);
 	});
@@ -331,7 +387,7 @@ describe("paste, drop and upload command", () => {
 		requestUrl.mockResolvedValueOnce(OK).mockRejectedValue(new Error("Request failed, status 403"));
 		const t = setup({ uploadOnDrag: true });
 		await run(t, type, [png("a.png"), png("b.png")]);
-		expect(t.editor.text).toMatch(/^!\[image\]\(\S+\)\nError uploading file: /);
+		expect(t.editor.text).toMatch(/^!\[image\]\(\S+\)\nUpload failed: b\.pngbefore/);
 		expect(notices).not.toContain(SUCCESS);
 		expect(notices).toContain("Uploaded 1 of 2 files.");
 	});
@@ -363,5 +419,119 @@ describe("paste, drop and upload command", () => {
 		await run(t, type, [png("a.png")]);
 		expect(t.editor.text).toBe(OTHER_NOTE);
 		expect(notices).not.toContain(SUCCESS);
+	});
+
+	it.each(types)("%s: credentials in an error reach neither the note nor a notice", async (type) => {
+		requestUrl.mockResolvedValueOnce(OK).mockRejectedValue(new Error(`InvalidAccessKeyId ${ACCESS_KEY} ${SECRET_KEY}`));
+		const t = setup({ uploadOnDrag: true });
+		await run(t, type, [png("a.png"), png("b.png")]);
+		const visible = [t.editor.text, ...notices].join("\n");
+		expect(visible).toContain("Upload failed: b.png");
+		expect(visible).not.toContain(ACCESS_KEY);
+		expect(visible).not.toContain(SECRET_KEY);
+	});
+
+	it("input: another note opened in the same tab while picking a file is not edited", async () => {
+		const t = setup();
+		await run(t, "input", [png("a.png")], t.switchNoteInSameTab);
+		expect(requestUrl).not.toHaveBeenCalled();
+		expect(t.editor.text).toBe(OTHER_NOTE);
+		expect(notices).not.toContain(SUCCESS);
+	});
+
+	it("input: uses the note and cursor from before picking when another tab opens", async () => {
+		const t = setup({ localUpload: true, localUploadFolder: "${basename}" });
+		await run(t, "input", [png("a.png")], () => {
+			t.openNoteInNewTab();
+			t.editor.getCursor = () => ({ line: 0, ch: 6 });
+		});
+		expect(t.editor.text).toMatch(/^!\[image\]\(foo\/\S+\.png\)before/);
+	});
+
+	describe("editor outside a Markdown view", () => {
+		it("inserts while its editor is unchanged", async () => {
+			const t = setup();
+			await run(t, "paste", [png("a.png")], undefined, { file: t.note, editor: t.editor });
+			expect(t.editor.text).toMatch(/^!\[image\]/);
+		});
+
+		it.each([
+			["another file", (t: ReturnType<typeof setup>) => ({ file: t.other })],
+			["no editor", () => ({ editor: undefined })],
+		])("does not insert once it has %s", async (_name, change) => {
+			const t = setup();
+			const info = { file: t.note, editor: t.editor };
+			requestUrl.mockImplementation(() => { Object.assign(info, change(t)); return Promise.resolve(OK); });
+			await run(t, "paste", [png("a.png")], undefined, info);
+			expect(t.editor.text).toBe(NOTE);
+			expect(notices).not.toContain(SUCCESS);
+		});
+	});
+});
+
+describe("localUpload: the plugin's own copies do not trigger auto-upload", () => {
+	const local = { localUpload: true, localUploadFolder: "copies", uploadOnDrag: true };
+	const MAX_EVENTS = 4; // stops the loop this guards against
+
+	/** Makes each written file send a create event, as a vault does. */
+	function echoCreate(t: ReturnType<typeof setup>, when: "before the write resolves" | "after the upload ends") {
+		const events: Promise<void>[] = [];
+		t.writeBinary.mockImplementation((path: string) => {
+			if (events.length >= MAX_EVENTS) return Promise.resolve();
+			const event = () => t.createAt(normalizePath(path));
+			events.push(when === "before the write resolves" ? event() : wait(100).then(event));
+			return Promise.resolve();
+		});
+		return async () => {
+			for (const event of events) await event; // also covers events added while waiting
+		};
+	}
+	const copyPath = (t: ReturnType<typeof setup>) => normalizePath(t.writeBinary.mock.calls[0][0] as string);
+
+	describe.each(["before the write resolves", "after the upload ends"] as const)("create event %s", (when) => {
+		it.each(["copies", "/copies//sub/", "Cop\u00A0ies"])("auto-upload to %j", async (localUploadFolder) => {
+			const t = setup({ ...local, localUploadFolder });
+			const settled = echoCreate(t, when);
+			await t.create();
+			await settled();
+			expect.soft(t.writeBinary).toHaveBeenCalledTimes(1);
+			expect.soft(t.trashedPaths()).toEqual(["Assets/image.png"]);
+		});
+
+		it.each(["paste", "drop", "input"])("%s", async (type) => {
+			const t = setup(local);
+			const settled = echoCreate(t, when);
+			await run(t, type, [png("a.png"), png("b.png")]);
+			await settled();
+			expect.soft(t.writeBinary).toHaveBeenCalledTimes(2);
+			expect.soft(t.trashedPaths()).toEqual([]);
+		});
+	});
+
+	it("a file added later at the same path is uploaded", async () => {
+		const t = setup(local);
+		const settled = echoCreate(t, "before the write resolves");
+		await run(t, "paste", [png("a.png")]);
+		await settled();
+		t.writeBinary.mockReset().mockResolvedValue(undefined);
+		const path = "copies/" + (/copies\/(\S+?\.png)/.exec(t.editor.text)?.[1] ?? "");
+		await t.createAt(path);
+		expect(t.trashedPaths()).toEqual([path]);
+	});
+
+	it("a failed write does not block a later file at the same path", async () => {
+		const t = setup(local);
+		t.writeBinary.mockRejectedValueOnce(new Error("ENOSPC"));
+		await run(t, "paste", [png("a.png")]);
+		await t.createAt(copyPath(t));
+		expect(t.trashedPaths()).toEqual([copyPath(t)]);
+	});
+
+	it("a copy whose create event never comes is forgotten after a while", async () => {
+		const t = setup(local);
+		await run(t, "paste", [png("a.png")]);
+		vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 5 * 60_000 + 1 });
+		await t.createAt(copyPath(t));
+		expect(t.trashedPaths()).toEqual([copyPath(t)]);
 	});
 });
