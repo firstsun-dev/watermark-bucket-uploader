@@ -27,7 +27,7 @@ The settings tab SHALL present exactly six top-level sections in this order: Sto
 The plugin SHALL load configuration saved by earlier versions without losing or changing any value. Opening the settings tab, moving focus through it, and closing it SHALL NOT change saved configuration.
 
 #### Scenario: Upgrading with an existing configuration
-- **WHEN** a user with a saved configuration installs the new version
+- **WHEN** a user with a complete saved configuration installs the new version
 - **THEN** every saved value is unchanged
 - **AND** uploads use the same endpoint, object key, link and image processing as before
 

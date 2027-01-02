@@ -2,12 +2,12 @@
 
 ## Purpose
 
-Defines how users choose a storage provider, get safe default values, and verify the connection, without overwriting their configuration or exposing credentials.
+Defines how users choose a storage provider, get safe default values, and verify the connection, and when uploads may use it, without overwriting their configuration or exposing credentials.
 
 ## ADDED Requirements
 
 ### Requirement: Provider choice
-The Storage section SHALL offer Cloudflare R2, AWS S3, MinIO, Backblaze B2 and Other S3-compatible. The choice SHALL only affect defaults, hints and validation. It SHALL NOT itself change where uploads are sent.
+The Storage section SHALL offer Cloudflare R2, AWS S3, MinIO, Backblaze B2 and Other S3-compatible. Selecting one SHALL apply its defaults and adjust hints and validation. Uploads SHALL follow the saved connection settings, never the provider name.
 
 #### Scenario: Existing R2 configuration
 - **WHEN** a user whose saved endpoint is on `r2.cloudflarestorage.com` opens settings after upgrading
@@ -51,15 +51,15 @@ When access key, secret key, region, bucket and, if a custom endpoint is in use,
 - **AND** a hint says that requests go to that endpoint and how to turn it off
 
 ### Requirement: No fallback to another provider
-After the user selects a provider other than AWS S3, or turns on the custom endpoint, uploads SHALL fail while the custom endpoint is on and blank. They SHALL NOT be sent to the default AWS endpoint. This applies whether the custom endpoint was on before the selection or not. Loading or viewing settings SHALL NOT change a saved blank endpoint.
+After the user selects a provider other than AWS S3, or turns on the custom endpoint, uploads SHALL be refused while the custom endpoint is on and blank. They SHALL NOT be sent to the default AWS endpoint. This applies whether the custom endpoint was on before the selection or not.
 
 #### Scenario: Upload before the endpoint is entered
 - **WHEN** a new user selects MinIO, fills everything except the endpoint, and pastes an image
-- **THEN** no request is sent to any AWS host
+- **THEN** the upload is refused and no request is sent
 
-#### Scenario: Custom endpoint already on and blank
-- **WHEN** a saved setup has the custom endpoint on and an empty endpoint, and the user selects MinIO and uploads an image
-- **THEN** the upload fails and no request is sent to any AWS host
+#### Scenario: Custom endpoint already on and empty
+- **WHEN** an existing setup that reaches AWS through an empty custom endpoint has uploaded an image, and the user then selects MinIO and uploads another
+- **THEN** the second upload is refused and no further request is sent
 
 #### Scenario: Going back to AWS
 - **WHEN** the user then selects AWS S3
@@ -67,11 +67,72 @@ After the user selects a provider other than AWS S3, or turns on the custom endp
 
 #### Scenario: Custom endpoint turned on by hand
 - **WHEN** the user turns on the custom endpoint without entering one, and uploads an image
-- **THEN** the upload fails and no request is sent to any AWS host
+- **THEN** the upload is refused and no request is sent
 
-#### Scenario: Upgrade without choosing a provider
-- **WHEN** a saved setup has the custom endpoint on and an empty endpoint, and the user only opens and closes settings
-- **THEN** the saved data and the upload destination are unchanged
+### Requirement: Existing empty endpoint keeps working
+A setup saved by an earlier version with the custom endpoint on and an empty endpoint SHALL keep sending requests to the AWS host it uses today, until the user selects a provider other than AWS S3 or turns the custom endpoint on again. The Storage section SHALL name that host and say which actions will block uploads.
+
+#### Scenario: Only viewing settings
+- **WHEN** the user of such a setup opens settings, moves through the fields and closes settings
+- **THEN** nothing is saved and the saved data is identical
+- **AND** the next upload goes to the same AWS host as before
+
+#### Scenario: Hint for the compatible state
+- **WHEN** the user of such a setup opens settings
+- **THEN** a hint names the AWS host that requests go to, and does not say that uploads fail
+
+#### Scenario: Testing the compatible state
+- **WHEN** the user of such a setup runs the connection test
+- **THEN** the endpoint field shows no error and the test request goes to the same AWS host as uploads
+
+#### Scenario: Turning the custom endpoint off and on
+- **WHEN** the user of such a setup turns the custom endpoint off and on again without entering an endpoint
+- **THEN** the hint says that uploads are blocked, the connection test reports the endpoint as required
+- **AND** uploads are refused and no request is sent
+
+### Requirement: Uploads use only the current connection settings
+When a connection setting is saved, the previous connection SHALL no longer be available to uploads by the time the save action returns, without waiting for the data file. Uploads that have not been sent SHALL use the new settings together. An upload already sent MAY finish with the old ones.
+
+#### Scenario: Setup becomes unusable
+- **WHEN** an upload has succeeded, and the user then clears the region, clears a key, or leaves the custom endpoint on and blank
+- **THEN** every later upload in the same session is refused and no further request is sent
+
+#### Scenario: Setup becomes usable again
+- **WHEN** the user then restores valid settings
+- **THEN** the next upload is sent to the restored destination without restarting the plugin
+
+#### Scenario: Data file is slow or cannot be written
+- **WHEN** the user clears the region and the data file has not been written yet, or writing fails
+- **THEN** uploads are already refused
+
+#### Scenario: Change during image processing
+- **WHEN** the user saves a different endpoint and bucket while an image is being converted for upload
+- **THEN** the image is sent to the new endpoint and bucket, and its link matches them
+
+### Requirement: Uploads without a usable connection are refused
+Uploads to the bucket SHALL be refused before sending when region, bucket, access key or secret key is blank, or when a custom endpoint is in use and blank. The existing empty endpoint described above is the only exception. The system SHALL show which settings are missing and where to enter them, without showing any value.
+
+#### Scenario: Missing region and secret key
+- **WHEN** region and secret key are blank and the user pastes an image
+- **THEN** a message names both settings and where to enter them
+- **AND** no request is sent, nothing is inserted into the note, and no success message appears
+
+#### Scenario: Incomplete setup at startup
+- **WHEN** the plugin starts with a blank access key and the user pastes an image
+- **THEN** the upload is refused and the saved data is unchanged
+
+#### Scenario: Copying to a local folder
+- **WHEN** no connection setting is filled and copying to a local folder is on, globally or in the note's frontmatter
+- **THEN** the image is copied as before
+
+#### Scenario: Frontmatter turns local copying off
+- **WHEN** no connection setting is filled, local copying is on globally, and the note's frontmatter turns it off
+- **THEN** the upload is refused
+
+#### Scenario: Refused auto-upload keeps the original
+- **WHEN** an image is added to the vault and its auto-upload is refused
+- **THEN** the original file is still in its place and not in the trash
+- **AND** its link in the note is unchanged
 
 ### Requirement: Destination mismatch is visible
 When the saved endpoint does not match the selected provider, the Storage section SHALL show a hint that names the host requests go to. The hint SHALL follow the provider table in the design and SHALL NOT block saving, testing or uploading. An unrecognized host SHALL NOT be described as an error.
